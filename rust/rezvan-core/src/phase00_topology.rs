@@ -56,7 +56,8 @@ impl Line {
                 if target != [0u8; 8] && target != self.engines[to].node_id() {
                     continue;
                 }
-                let (message, followups) = self.engines[to].process_incoming(&bytes, -60, timestamp);
+                let (message, followups) =
+                    self.engines[to].process_incoming(&bytes, -60, timestamp);
                 if let Some(message) = message {
                     self.messages.push((to, message));
                 }
