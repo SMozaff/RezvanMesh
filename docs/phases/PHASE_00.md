@@ -17,14 +17,14 @@
 
 ## Mission and boundaries
 
-Create a reproducible engineering baseline, confirm or refute the prior audit, and establish approved requirements and measurable gates before core fixes. Retain Kotlin/Compose, Rust and existing maintained cryptographic primitives. Preserve Gate 1 ACK behavior and existing release limitations. Do not rewrite the routing engine, alter cryptographic protocols, enable voice/recovery, change native binaries, publish releases, weaken authentication, or mark failures as passing in this phase. The draft kickoff commits contain documentation only; implementation of harness and CI is subsequent Phase 00 work.
+Create a reproducible engineering baseline, confirm or refute the prior audit, and establish approved requirements and measurable gates before core fixes. Retain Kotlin/Compose, Rust and existing maintained cryptographic primitives. Preserve Gate 1 ACK behavior and existing release limitations. Do not rewrite the routing engine, alter cryptographic protocols, enable voice/recovery, change native binaries, publish releases, weaken authentication, or mark failures as passing in this phase. The kickoff commit contained documentation only. A subsequent behavior-preserving receive-dispatch extraction and characterization harness enable baseline execution; no transport or routing fix is included.
 
 ## Work packages
 
 | ID | Work and concrete outputs | Exit evidence | Kickoff |
 |---|---|---|---|
 | P00-W01 | Pin source; inventory toolchains, dependency locks, ABI, CI and artifacts. Record clean checkout and exact hashes. | Ledger, pinned version manifest, historical CI metadata, fresh build logs and artifact hashes | Source/metadata done; build not run |
-| P00-W02 | Review 15 audit findings; implement failing RZ-001/RZ-002 tests without changing production behavior. | L0 register and named real-path failing regression reports, or approved refutation | Source register done; reproduction pending |
+| P00-W02 | Review 15 audit findings; implement failing RZ-001/RZ-002 tests without changing production behavior. | L0 register and named real-path failing regression reports, or approved refutation | Source register done; characterization tests submitted, CI pending |
 | P00-W03 | Document actual architecture, packet/action contracts, timestamp and state ownership. Resolve deviations with code; draft target contracts and ADRs. | Reviewed architecture and wire/state spec and compatibility decisions | Snapshot drafted; review pending |
 | P00-W04 | Draft product requirements, threat model, scope and release gates, then obtain explicit owner approval. | Signed-off decisions and linked tests | Proposed; approval pending |
 | P00-W05 | Establish deterministic fixtures, raw evidence capture and exact-commit clean builds; validate shell commands and harness. | Re-runnable fixture, environment manifest, CI artifacts and evidence records | Not run |

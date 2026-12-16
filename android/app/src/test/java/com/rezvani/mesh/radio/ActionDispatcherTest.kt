@@ -4,6 +4,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.runBlocking
 
 /**
  * Regression tests for action-frame dispatch.
@@ -21,6 +22,7 @@ class ActionDispatcherTest {
         var wifiPort: Int? = null
         var wifiData: ByteArray? = null
         var wifiAccepted = true
+        val bleSends = mutableListOf<Pair<String, ByteArray>>()
         var advertised: ByteArray? = null
         var scanIntervalMs: Long? = null
         var scanWindowMs: Long? = null
@@ -61,7 +63,10 @@ class ActionDispatcherTest {
         override fun setWifiTxPower(dbm: Int) = Unit
         override fun onDestroy() = Unit
         override fun getMacForNodeId(nodeIdHex: String): String? = null
-        override fun sendToNodeId(nodeIdHex: String, data: ByteArray) = SendResult.NoReachablePeer
+        override fun sendToNodeId(nodeIdHex: String, data: ByteArray): SendResult {
+            bleSends.add(nodeIdHex to data.copyOf())
+            return SendResult.NoReachablePeer
+        }
     }
 
     /** Build an action frame exactly the way `rezvan-core/src/action.rs` does. */
@@ -160,5 +165,64 @@ class ActionDispatcherTest {
         // peer -- what matters is that it reached the BLE path at all.
         ActionDispatcher.dispatch(frame, radio)
         assertEquals(null, radio.wifiIp)
+    }
+
+    /**
+     * P00-T01: observe baseline loss, NOT a passing delivery regression.
+     * The identical type-03 bytes reach the radio via the outgoing dispatcher.
+     * On the actual service receive seam, the UI/ACK callbacks still execute,
+     * but no radio call is made. Phase 01 must invert the zero-send assertion.
+     */
+    @Test
+    fun phase00IncomingRelayLossCharacterization() = runBlocking {
+        val target = ByteArray(8) { 0x11 }
+        val packet = byteArrayOf(1, 2, 3, 4)
+        val messageId = ByteArray(16) { 0x22 }
+        val senderId = ByteArray(8) { 0x33 }
+        val ui = ByteArray(39).apply {
+            this[36] = 1 // content length, big endian
+            this[37] = 0x41 // content
+            this[38] = 0 // no protocol message ID
+        }
+        val relay = actionFrame(0x03, target + packet)
+        val notify = actionFrame(0x05, ui)
+        val ack = actionFrame(0x07, messageId + senderId)
+        val batch = byteArrayOf(3) + relay.copyOfRange(1, relay.size) +
+                notify.copyOfRange(1, notify.size) + ack.copyOfRange(1, ack.size)
+
+        val outgoing = FakeRadioController()
+        ActionDispatcher.dispatch(relay, outgoing)
+        assertEquals(1, outgoing.bleSends.size)
+        assertEquals("1111111111111111", outgoing.bleSends.single().first)
+        assertArrayEquals(packet, outgoing.bleSends.single().second)
+
+        val receiving = FakeRadioController()
+        val events = mutableListOf<String>()
+        dispatchIncomingActions(batch, receiving, { msg ->
+            assertArrayEquals(byteArrayOf(0x41), msg.content)
+            events.add("UI")
+        }, { id, sender ->
+            assertArrayEquals(messageId, id)
+            assertArrayEquals(senderId, sender)
+            events.add("ACK")
+        })
+        assertEquals(listOf("UI", "ACK"), events)
+        assertEquals("RZ-001 baseline: incoming relay was dropped; invert after remediation",
+            0, receiving.bleSends.size)
+        println("P00-T01 BASELINE_DEFECT_OBSERVED: outgoing=1 incoming=0 UI=1 ACK=1")
+    }
+
+    @Test
+    fun phase00IncomingMalformedFramesDoNotNotify() = runBlocking {
+        val radio = FakeRadioController()
+        val frames = listOf(null, byteArrayOf(), byteArrayOf(0),
+            byteArrayOf(1, 7, 0), byteArrayOf(1, 7, 0, 24, 1),
+            actionFrame(0x7f, byteArrayOf(1)), actionFrame(0x05, ByteArray(37)))
+        for (frame in frames) {
+            dispatchIncomingActions(frame, radio,
+                { error("Malformed frame notified UI") },
+                { _, _ -> error("Malformed frame notified ACK") })
+        }
+        assertTrue(radio.bleSends.isEmpty())
     }
 }

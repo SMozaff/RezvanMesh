@@ -1988,3 +1988,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "phase00_topology.rs"]
+mod phase00_topology;
