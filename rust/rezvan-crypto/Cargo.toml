@@ -21,14 +21,14 @@ edition = "2021"
 # state format are unchanged. The existing test suite -- which includes RFC 5869
 # vectors and cross-node sign/verify round-trips -- is what verifies that.
 chacha20poly1305 = "0.10"
-ed25519-dalek = "2.2"
+ed25519-dalek = "3.0"
 getrandom = "0.2"
 hmac = "0.12"
 sha2 = "0.10"
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 zeroize = "1"
 
 # `CryptoProvider` and `CryptoError` are implemented in terms of the above.
 thiserror = "1.0"
 # Olm / Double Ratchet session and account state.
-vodozemac = "0.10"
+vodozemac = "0.11.2"
