@@ -152,20 +152,22 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeInit(
     let crypto = Box::new(rezvan_crypto::SodiumCryptoProvider);
     let mut engine = MeshEngine::new(&seed_array, crypto);
 
-    // Restore prior session material. Every failure mode here is
-    // non-fatal by design: a fresh install, a corrupt file, or a state file
-    // belonging to a different identity all mean "start clean and re-handshake",
-    // which is exactly how the engine behaved before persistence existed.
-    // Failing to start the engine instead would be strictly worse.
+    // Never overwrite an unreadable authenticated state with fresh keys.
+    // Recovery requires an explicit local reset or restoration of a backup.
     if let Some(dir) = storage_dir.as_deref() {
         let path = persistence::state_path(dir);
         match persistence::load(&path, &seed_array) {
-            Ok(Some(state)) => match engine.import_state(state) {
-                Ok(()) => log::info!("restored mesh engine state from {}", path.display()),
-                Err(e) => log::warn!("discarding unparsable mesh engine state: {e}"),
-            },
-            Ok(None) => log::info!("no prior mesh engine state at {}", path.display()),
-            Err(e) => log::warn!("could not read mesh engine state: {e}"),
+            Ok(Some(state)) => {
+                if let Err(e) = engine.import_state(state) {
+                    log::error!("mesh state restore failed: {e}");
+                    return 0;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::error!("mesh state unavailable: {e}");
+                return 0;
+            }
         }
     }
 
@@ -893,3 +895,48 @@ mod registry_tests {
 
 #[cfg(test)]
 mod phase00_migration;
+
+/// Local identity controls. Operations must be checkpointed by the caller.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativePeerIdentityChanged(
+    mut env: JNIEnv, _class: JClass, core_ptr: jlong, peer: JByteArray,
+) -> jboolean {
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else { return 0; };
+    with_engine(core_ptr, |engine| engine.peer_identity_changed(&peer)).unwrap_or(false) as jboolean
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeRevokePeer(
+    mut env: JNIEnv, _class: JClass, core_ptr: jlong, peer: JByteArray,
+) -> jboolean {
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else { return 0; };
+    with_engine(core_ptr, |engine| engine.revoke_peer(&peer)).is_some() as jboolean
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeExpireSessions(
+    _env: JNIEnv, _class: JClass, core_ptr: jlong, now: jlong, max_age: jlong,
+) {
+    if now > 0 && max_age > 0 {
+        with_engine(core_ptr, |engine| engine.expire_sessions(now as u64, max_age as u64));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeApprovePeer(
+    mut env: JNIEnv, _class: JClass, core_ptr: jlong, peer: JByteArray,
+) -> jboolean {
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else { return 0; };
+    with_engine(core_ptr, |engine| engine.approve_peer(&peer)).is_some() as jboolean
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativePeerFingerprint(
+    mut env: JNIEnv, _class: JClass, core_ptr: jlong, peer: JByteArray,
+) -> jbyteArray {
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else { return std::ptr::null_mut(); };
+    let Some(Some(key)) = with_engine(core_ptr, |engine| engine.peer_fingerprint(&peer)) else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &key).unwrap_or(std::ptr::null_mut())
+}

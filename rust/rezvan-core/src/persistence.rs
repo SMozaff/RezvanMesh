@@ -69,6 +69,7 @@ pub struct PersistedEngineState {
 
 #[derive(Debug)]
 pub enum PersistError {
+    InvalidState,
     Io(std::io::Error),
     Serialize(String),
     Deserialize(String),
@@ -77,6 +78,7 @@ pub enum PersistError {
 impl std::fmt::Display for PersistError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            PersistError::InvalidState => f.write_str("invalid or unauthenticated state"),
             PersistError::Io(e) => write!(f, "io: {e}"),
             PersistError::Serialize(e) => write!(f, "serialize: {e}"),
             PersistError::Deserialize(e) => write!(f, "deserialize: {e}"),
@@ -139,26 +141,14 @@ pub fn load(path: &Path, seed: &[u8; 32]) -> Result<Option<PersistedEngineState>
         Err(e) => return Err(PersistError::Io(e)),
     };
 
-    if blob.len() < MAGIC.len() + 1 {
-        // Too short to even contain a header -- treat as absent rather than
-        // erroring, so a garbage file degrades to a re-handshake.
-        return Ok(None);
+    if blob.len() < MAGIC.len() + 1 || &blob[..MAGIC.len()] != MAGIC
+        || blob[MAGIC.len()] != FORMAT_VERSION
+    {
+        return Err(PersistError::InvalidState);
     }
-    if &blob[..MAGIC.len()] != MAGIC {
-        return Ok(None);
-    }
-    if blob[MAGIC.len()] != FORMAT_VERSION {
-        // A future/older format. Same reasoning: start clean rather than guess.
-        return Ok(None);
-    }
-
     let sealed = &blob[MAGIC.len() + 1..];
-    let plaintext = match secure_store::open_state(&secure_store::derive_state_key(seed), sealed) {
-        Some(plaintext) => plaintext,
-        // Wrong seed, tampered file, or truncated ciphertext. Indistinguishable
-        // by design -- all three are "we don't have valid state".
-        None => return Ok(None),
-    };
+    let plaintext = secure_store::open_state(&secure_store::derive_state_key(seed), sealed)
+        .ok_or(PersistError::InvalidState)?;
 
     match serde_json::from_slice::<PersistedEngineState>(&plaintext) {
         Ok(state) => Ok(Some(state)),

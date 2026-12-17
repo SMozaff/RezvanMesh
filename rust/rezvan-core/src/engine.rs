@@ -1066,6 +1066,26 @@ impl MeshEngine {
         self.sessions.key_bundle()
     }
 
+    pub fn peer_fingerprint(&self, peer: &NodeId) -> Option<[u8; 32]> {
+        self.sessions.peer_fingerprint(peer)
+    }
+
+    pub fn peer_identity_changed(&self, peer: &NodeId) -> bool {
+        self.sessions.peer_identity_changed(peer)
+    }
+
+    pub fn approve_peer(&mut self, peer: &NodeId) {
+        self.sessions.allow_peer(peer);
+    }
+
+    pub fn revoke_peer(&mut self, peer: &NodeId) {
+        self.sessions.revoke_peer(peer);
+    }
+
+    pub fn expire_sessions(&mut self, now: u64, max_age: u64) {
+        self.sessions.expire_sessions(now, max_age);
+    }
+
     pub fn register_peer_keys(&mut self, peer: &NodeId, bundle: &[u8]) -> bool {
         let Some(key) = bundle.get(96..128) else {
             return false;

@@ -382,6 +382,7 @@ class RezvanRadioService : Service() {
                     // that only happened in onDestroy would lose everything
                     // exactly when it mattered most.
                     if (++ticksSinceSave >= STATE_SAVE_INTERVAL_TICKS) {
+                        com.rezvani.mesh.MeshCore.nativeExpireSessions(enginePtr, System.currentTimeMillis(), 30L * 24 * 60 * 60 * 1000)
                         ticksSinceSave = 0
                         saveEngineState()
                     }
@@ -479,6 +480,7 @@ class RezvanRadioService : Service() {
                 val result = withContext(Dispatchers.IO) {
                     com.rezvani.mesh.MeshCore.nativeProcessIncoming(enginePtr, data, rssi, System.currentTimeMillis() * 1000)
                 }
+                if (result != null && !withContext(Dispatchers.IO) { saveEngineState() }) return@launch
                 dispatchIncomingActions(
                     result,
                     radioController,
@@ -498,6 +500,23 @@ class RezvanRadioService : Service() {
                 DiagLogger.err("SERVICE", "Packet error: ${e.message}", e)
             }
         }
+    }
+
+    /** Read the pinned signing key and any blocked key-change indication. */
+    fun peerIdentity(peer: ByteArray): Pair<ByteArray?, Boolean> {
+        val ptr = enginePtr
+        if (ptr == 0L || peer.size != 8) return null to false
+        return com.rezvani.mesh.MeshCore.nativePeerFingerprint(ptr, peer) to
+            com.rezvani.mesh.MeshCore.nativePeerIdentityChanged(ptr, peer)
+    }
+
+    /** Called after explicit user confirmation. A new announcement is required. */
+    fun setPeerAllowed(peer: ByteArray, allowed: Boolean): Boolean {
+        val ptr = enginePtr
+        if (ptr == 0L || peer.size != 8) return false
+        val changed = if (allowed) com.rezvani.mesh.MeshCore.nativeApprovePeer(ptr, peer)
+            else com.rezvani.mesh.MeshCore.nativeRevokePeer(ptr, peer)
+        return changed && saveEngineState()
     }
 
     fun setConnection(conn: MeshServiceConnection?) {

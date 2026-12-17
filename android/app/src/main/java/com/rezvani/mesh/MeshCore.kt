@@ -39,6 +39,11 @@ object MeshCore {
         }
     }
 
+    @JvmStatic external fun nativePeerFingerprint(corePtr: Long, peer: ByteArray): ByteArray?
+    @JvmStatic external fun nativePeerIdentityChanged(corePtr: Long, peer: ByteArray): Boolean
+    @JvmStatic external fun nativeRevokePeer(corePtr: Long, peer: ByteArray): Boolean
+    @JvmStatic external fun nativeApprovePeer(corePtr: Long, peer: ByteArray): Boolean
+    @JvmStatic external fun nativeExpireSessions(corePtr: Long, now: Long, maxAge: Long)
     @JvmStatic external fun nativeInit(seed: ByteArray, storagePath: String): Long
     /**
      * Encrypt and atomically persist the engine's session state (Olm account +
