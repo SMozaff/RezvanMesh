@@ -106,18 +106,33 @@ fn phase00_line_discovery_characterization() {
     line.deliver(1, ack, 60_002_000);
     assert_eq!(line.receipts, vec![(0, MESSAGE_ID, b)]);
 
-    // Baseline characterization: these assertions intentionally describe
-    // the defect, NOT desired behavior. Phase 02 must replace them with
-    // a verified remote identity/route/message/ACK round trip.
-    assert!(line.engines[0].sessions.peer_ed25519_identity(&c).is_none());
+    // Discovery now propagates authenticated key announcements across B.
+    // Route installation is a separate Phase 02 requirement.
+    assert!(line.engines[0].sessions.peer_ed25519_identity(&c).is_some());
+    assert!(line.engines[2].sessions.peer_ed25519_identity(&a).is_some());
     assert!(line.engines[0].routing.get_best_route(&c).is_none());
-    assert!(line.engines[2].sessions.peer_ed25519_identity(&a).is_none());
     assert!(line.engines[2].routing.get_best_route(&a).is_none());
     let remote = line.engines[0].send_message_v1(&c, [0xB6; 16], 60_003, 0, BODY);
-    assert!(remote.is_empty(), "RZ-002 baseline remote send should fail");
-    assert_eq!(line.messages.len(), 1);
+    line.deliver(0, remote, 60_003_000);
+    assert_eq!(line.messages.len(), 1, "no multihop route installed yet");
     assert_eq!(line.receipts.len(), 1);
-    println!(
-        "P00-T02 BASELINE_DEFECT_OBSERVED: adjacent message/ACK=1 remote identity/route/send=0"
-    );
+}
+
+#[test]
+fn phase02_discovery_rejects_tampering_and_suppresses_repeats() {
+    let mut line = Line::new();
+    let origin = line.engines[0].node_id();
+    let bundle = line.engines[0].sessions.key_bundle();
+    let packet = line.engines[0].build_signed_packet(0x05, 8, &[0; 8], &bundle);
+    let mut tampered = packet.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    let (_, rejected) = line.engines[1].process_incoming(&tampered, -60, 1);
+    assert!(!rejected.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+    assert!(line.engines[1].sessions.peer_ed25519_identity(&origin).is_none());
+    let (_, forwarded) = line.engines[1].process_incoming(&packet, -60, 2);
+    assert!(forwarded.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+    assert!(line.engines[1].sessions.peer_ed25519_identity(&origin).is_some());
+    let (_, repeated) = line.engines[1].process_incoming(&packet, -60, 3);
+    assert!(!repeated.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
 }
