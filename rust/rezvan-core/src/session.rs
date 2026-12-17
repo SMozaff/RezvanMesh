@@ -13,6 +13,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+// Bound remotely discovered identities without evicting existing sessions.
+const MAX_PEER_KEYS: usize = 512;
+const MAX_KEY_BUNDLE_BYTES: usize = 256;
+
 use rezvan_common::{NodeId, CAPABILITY_FORMAT_VERSION, CAP_MESSAGE_ID_AND_ACK};
 use rezvan_crypto::{CryptoProvider, IdentityKeypair};
 use vodozemac::olm::{Account, OlmMessage, Session, SessionConfig};
@@ -451,7 +455,8 @@ impl SessionManager {
     pub fn register_peer_keys(&mut self, peer: &NodeId, bundle: &[u8]) -> bool {
         if self.revoked_peers.contains(peer)
             || self.changed_peers.contains(peer)
-            || bundle.len() < 164
+            || !(164..=MAX_KEY_BUNDLE_BYTES).contains(&bundle.len())
+            || (!self.peer_keys.contains_key(peer) && self.peer_keys.len() >= MAX_PEER_KEYS)
         {
             return false;
         }
@@ -759,6 +764,12 @@ impl SessionManager {
     /// than a clean re-handshake, because it fails as "message didn't arrive"
     /// rather than as a diagnosable error.
     pub fn import_state(&mut self, state: PersistedSessionState) -> Result<(), String> {
+        if state.peer_keys.len() > MAX_PEER_KEYS
+            || state.session_pickles.len() > MAX_PEER_KEYS
+            || state.alternate_pickles.len() > MAX_PEER_KEYS
+        {
+            return Err("peer state exceeds capacity".into());
+        }
         let account_pickle: AccountPickle = serde_json::from_str(&state.account_pickle)
             .map_err(|e| format!("account pickle: {e}"))?;
         let account = Account::from_pickle(account_pickle);
@@ -1155,5 +1166,33 @@ mod tests {
             bob_key_before,
             "Bob must not regress to a peer's older epoch"
         );
+    }
+}
+
+#[cfg(test)]
+mod phase03_admission_tests {
+    use super::*;
+    use rezvan_crypto::{identity::generate_identity, SodiumCryptoProvider};
+
+    #[test]
+    fn peer_capacity_rejects_new_keys_but_allows_refresh() {
+        let mut manager = SessionManager::new(
+            Box::new(SodiumCryptoProvider),
+            generate_identity(&[71; 32]),
+        );
+        let mut other = SessionManager::new(
+            Box::new(SodiumCryptoProvider),
+            generate_identity(&[72; 32]),
+        );
+        let bundle = other.key_bundle();
+        for n in 0..MAX_PEER_KEYS {
+            let peer = (n as u64).to_be_bytes();
+            assert!(manager.register_peer_keys(&peer, &bundle));
+        }
+        assert!(!manager.register_peer_keys(&(MAX_PEER_KEYS as u64).to_be_bytes(), &bundle));
+        assert!(manager.register_peer_keys(&0u64.to_be_bytes(), &bundle));
+        let mut oversized = bundle.clone();
+        oversized.resize(MAX_KEY_BUNDLE_BYTES + 1, 0);
+        assert!(!manager.register_peer_keys(&0u64.to_be_bytes(), &oversized));
     }
 }

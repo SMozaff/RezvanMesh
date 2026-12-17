@@ -143,3 +143,15 @@ mod olm_regression_test {
         );
     }
 }
+
+
+/// SHA-256 over an ordered sequence of byte slices. Callers must use fixed
+/// lengths or explicit framing when boundaries are significant.
+pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finalize().into()
+}

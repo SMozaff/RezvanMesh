@@ -46,7 +46,7 @@
 //! AEAD is not possible, so it means corruption between seal and parse).
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use rezvan_crypto::secure_store;
@@ -57,6 +57,8 @@ const MAGIC: &[u8; 4] = b"RZVS";
 /// On-disk format version. Bump on any incompatible layout change; older
 /// versions are then treated as "no state" rather than misparsed.
 const FORMAT_VERSION: u8 = 1;
+// Reject oversized snapshots before allocating an unbounded input buffer.
+const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The full set of engine state, in serializable form.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -105,6 +107,10 @@ pub fn save(
     state: &PersistedEngineState,
 ) -> Result<(), PersistError> {
     let json = serde_json::to_vec(state).map_err(|e| PersistError::Serialize(e.to_string()))?;
+    // Reserve room for the format header, nonce and authentication tag.
+    if json.len() > MAX_STATE_BYTES - 64 {
+        return Err(PersistError::InvalidState);
+    }
     let sealed = secure_store::seal_state(&secure_store::derive_state_key(seed), &json);
 
     let mut blob = Vec::with_capacity(MAGIC.len() + 1 + sealed.len());
@@ -135,11 +141,21 @@ pub fn save(
 /// failures that are worth surfacing (unexpected I/O, or a decrypted payload
 /// that does not parse).
 pub fn load(path: &Path, seed: &[u8; 32]) -> Result<Option<PersistedEngineState>, PersistError> {
-    let blob = match fs::read(path) {
-        Ok(blob) => blob,
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(PersistError::Io(e)),
     };
+    if file.metadata().map_err(PersistError::Io)?.len() > MAX_STATE_BYTES as u64 {
+        return Err(PersistError::InvalidState);
+    }
+    let mut blob = Vec::new();
+    file.take(MAX_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut blob)
+        .map_err(PersistError::Io)?;
+    if blob.len() > MAX_STATE_BYTES {
+        return Err(PersistError::InvalidState);
+    }
 
     if blob.len() < MAGIC.len() + 1
         || &blob[..MAGIC.len()] != MAGIC
@@ -212,6 +228,18 @@ mod tests {
         let dir = temp_dir("missing");
         let path = state_path(dir.to_str().unwrap());
         assert!(load(&path, &[1u8; 32]).expect("load").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_state_is_rejected_before_decryption() {
+        let dir = temp_dir("oversized");
+        let path = state_path(dir.to_str().unwrap());
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_STATE_BYTES as u64 + 1)
+            .unwrap();
+        assert!(matches!(load(&path, &[1; 32]), Err(PersistError::InvalidState)));
         let _ = fs::remove_dir_all(&dir);
     }
 

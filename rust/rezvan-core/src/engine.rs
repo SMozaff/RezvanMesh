@@ -25,6 +25,9 @@ pub struct MeshEngine {
     node_id: NodeId,
     discovery_seen: std::collections::VecDeque<[u8; 64]>,
     discovery_routes: std::collections::VecDeque<(NodeId, NodeId, u32)>,
+    unsigned_seen: std::collections::HashSet<[u8; 32]>,
+    unsigned_order: std::collections::VecDeque<[u8; 32]>,
+    ingress_packets: u16,
 }
 
 impl MeshEngine {
@@ -48,10 +51,14 @@ impl MeshEngine {
             node_id,
             discovery_seen: std::collections::VecDeque::new(),
             discovery_routes: std::collections::VecDeque::new(),
+            unsigned_seen: std::collections::HashSet::new(),
+            unsigned_order: std::collections::VecDeque::new(),
+            ingress_packets: 0,
         }
     }
 
     pub fn tick(&mut self) -> Vec<Action> {
+        self.ingress_packets = 0;
         let mut actions = Vec::new();
         // Sequence wraparound: ACCEPTED LIMITATION, deliberately not fixed.
         //
@@ -169,6 +176,15 @@ impl MeshEngine {
         rssi: i32,
         timestamp: u64,
     ) -> (Option<DecryptedMessage>, Vec<Action>) {
+        // Bound expensive parsing and signature verification between ticks.
+        // Nested verified envelopes use the private path and consume no extra slot.
+        const MAX_INGRESS_PER_TICK: u16 = 1024;
+        if self.ingress_packets >= MAX_INGRESS_PER_TICK
+            || raw_packet.len() > MeshPacketHeader::SIZE + u16::MAX as usize + MESH_PACKET_SIGNATURE_LEN
+        {
+            return (None, Vec::new());
+        }
+        self.ingress_packets += 1;
         self.process_incoming_with_budget(raw_packet, rssi, timestamp, None)
     }
 
@@ -482,10 +498,22 @@ impl MeshEngine {
             0x02 | 0x03 | 0x06 | PACKET_TYPE_MESSAGE_ACK
         );
         if is_relay_candidate {
-            if self
-                .routing
-                .seen_and_record(header.originator, header.sequence)
-            {
+            let duplicate = if header.packet_type == 0x02 {
+                // An unsigned header cannot advance a signed origin's window.
+                // Fingerprint immutable ciphertext and endpoints, excluding
+                // hop fields that honest relays change.
+                let fingerprint = rezvan_crypto::sha256_parts(&[
+                    b"rezvanmesh/direct-relay/v1",
+                    &header.originator,
+                    &header.destination,
+                    &raw_packet[MeshPacketHeader::SIZE..payload_end],
+                ]);
+                self.seen_unsigned(fingerprint)
+            } else {
+                // All remaining relay candidates passed signature verification.
+                self.routing.seen_and_record(header.originator, header.sequence)
+            };
+            if duplicate {
                 // Already relayed this exact (originator, sequence) before
                 // -- drop silently to prevent relay loops/duplicate floods.
                 return (None, Vec::new());
@@ -520,6 +548,20 @@ impl MeshEngine {
         }
 
         self.dispatch_packet(&header, raw_packet, payload_end, timestamp, rssi)
+    }
+
+    fn seen_unsigned(&mut self, fingerprint: [u8; 32]) -> bool {
+        const MAX_UNSIGNED: usize = 4096;
+        if !self.unsigned_seen.insert(fingerprint) {
+            return true;
+        }
+        if self.unsigned_order.len() >= MAX_UNSIGNED {
+            if let Some(oldest) = self.unsigned_order.pop_front() {
+                self.unsigned_seen.remove(&oldest);
+            }
+        }
+        self.unsigned_order.push_back(fingerprint);
+        false
     }
 
     /// Verify the original announcement before caching or forwarding it.
@@ -563,8 +605,14 @@ impl MeshEngine {
             if self.sessions.peer_ed25519_identity(&header.originator) != Some(public) {
                 return (None, Vec::new());
             }
-        } else if !self.sessions.register_peer_keys(&header.originator, bundle) {
-            return (None, Vec::new());
+        } else {
+            // A previously evicted announcement must still pass the signed
+            // sequence window before it can update key material.
+            if self.routing.seen_and_record(header.originator, header.sequence)
+                || !self.sessions.register_peer_keys(&header.originator, bundle)
+            {
+                return (None, Vec::new());
+            }
         }
         // A signed relay announcement is a routing hint. Only use a relay
         // already reachable as a direct neighbor. It does not prove physical
@@ -2216,3 +2264,61 @@ mod phase00_topology;
 #[cfg(test)]
 #[path = "phase00_timestamp.rs"]
 mod phase00_timestamp;
+
+#[cfg(test)]
+mod phase03_ingress_tests {
+    use super::*;
+    use rezvan_crypto::SodiumCryptoProvider;
+
+    #[test]
+    fn unsigned_packets_cannot_poison_signed_replay_state() {
+        let mut sender = MeshEngine::new(&[41; 32], Box::new(SodiumCryptoProvider));
+        let mut receiver = MeshEngine::new(&[42; 32], Box::new(SodiumCryptoProvider));
+        let bundle = sender.key_bundle();
+        assert!(receiver.register_peer_keys(&sender.node_id(), &bundle));
+        let actions = sender.send_broadcast(b"authenticated");
+        let Action::SendBlePacket { data, .. } = &actions[0] else {
+            panic!("expected broadcast");
+        };
+        let mut forged = MeshPacketHeader::deserialize(data).unwrap();
+        forged.packet_type = 0x02;
+        forged.destination = receiver.node_id();
+        forged.payload_len = 1;
+        let mut packet = forged.serialize();
+        packet.push(0);
+        let _ = receiver.process_incoming(&packet, -60, 1);
+        let (message, _) = receiver.process_incoming(data, -60, 2);
+        assert_eq!(message.unwrap().content, b"authenticated");
+    }
+
+    #[test]
+    fn old_discovery_cannot_refresh_keys_after_cache_eviction() {
+        let mut sender = MeshEngine::new(&[44; 32], Box::new(SodiumCryptoProvider));
+        let mut receiver = MeshEngine::new(&[45; 32], Box::new(SodiumCryptoProvider));
+        let bundle = sender.key_bundle();
+        let packet = sender.build_signed_packet(0x05, 8, &[0; 8], &bundle);
+        let (_, first) = receiver.process_incoming(&packet, -60, 1);
+        assert!(first.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+        receiver.discovery_seen.clear();
+        let (_, replay) = receiver.process_incoming(&packet, -60, 2);
+        assert!(!replay.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+    }
+
+    #[test]
+    fn ingress_and_unsigned_cache_are_bounded() {
+        let mut engine = MeshEngine::new(&[43; 32], Box::new(SodiumCryptoProvider));
+        for n in 0u32..5000 {
+            let mut fingerprint = [0; 32];
+            fingerprint[..4].copy_from_slice(&n.to_be_bytes());
+            assert!(!engine.seen_unsigned(fingerprint));
+        }
+        assert_eq!(engine.unsigned_seen.len(), 4096);
+        for _ in 0..1024 {
+            let _ = engine.process_incoming(&[], -60, 0);
+        }
+        let _ = engine.process_incoming(&[], -60, 0);
+        assert_eq!(engine.ingress_packets, 1024);
+        let _ = engine.tick();
+        assert_eq!(engine.ingress_packets, 0);
+    }
+}
