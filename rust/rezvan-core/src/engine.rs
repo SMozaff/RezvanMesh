@@ -2329,4 +2329,22 @@ mod phase03_ingress_tests {
         let _ = engine.tick();
         assert_eq!(engine.ingress_packets, 0);
     }
+    #[test]
+    fn malformed_ingress_corpus_never_yields_a_message() {
+        let mut engine = MeshEngine::new(&[46; 32], Box::new(SodiumCryptoProvider));
+        let mut seed = 0x1234_5678u32;
+        for n in 0..4096 {
+            if n % 256 == 0 {
+                let _ = engine.tick();
+            }
+            let mut packet = vec![0; n % 257];
+            for byte in &mut packet {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = (seed >> 24) as u8;
+            }
+            let (message, _) = engine.process_incoming(&packet, -60, 0);
+            assert!(message.is_none());
+        }
+    }
+
 }

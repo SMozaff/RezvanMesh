@@ -30,13 +30,21 @@ guarantee is made.
 
 ## Remaining acceptance work
 
+- Wi-Fi Direct listeners bind to the group-owner address only while a group is
+  formed. Client count, per-client frame/byte rate, idle time and frame read
+  deadlines are bounded. Outbound connection establishment has a timeout.
+- Diagnostics now use bounded app-private files and redact common MAC, IPv4,
+  UUID and hexadecimal identifiers. Redaction is best effort; arbitrary payload
+  text and IPv6 addresses are not comprehensively sanitized.
+
+## Remaining acceptance work
+
 - Independently review recipient/context binding, discovery freshness, relay
   hop-budget enforcement and restart/rotation/revocation behavior.
 - Define and integrate channel membership distribution, rotation and
   revocation with Phase 06.
-- Audit Android Wi-Fi listening interfaces, socket/worker limits, idle
-  deadlines, cancellation and ingress budgets.
-- Audit diagnostic redaction, retention and export consent.
+- Verify Wi-Fi link authentication and cancellation of blocked writes on
+  real devices. Review diagnostic export consent and legacy external logs.
 - Expand parser fuzzing, negative vectors and storage failure injection.
 - Verify blocking dependency advisory results and reviewed exceptions on the
   exact candidate commit.
