@@ -543,7 +543,7 @@ impl MeshEngine {
                                     None => return (None, Vec::new()),
                                 }
                             } else {
-                                (None, timestamp, plain)
+                                (None, timestamp / 1_000, plain)
                             };
                         return (
                             Some(DecryptedMessage {
@@ -573,7 +573,7 @@ impl MeshEngine {
                         Some(DecryptedMessage {
                             conversation_id: [0u8; 16],
                             sender_id: header.originator,
-                            timestamp,
+                            timestamp: timestamp / 1_000,
                             message_type: 3,
                             protocol_message_id: None,
                             content,
@@ -634,7 +634,7 @@ impl MeshEngine {
                             Some(DecryptedMessage {
                                 conversation_id: conv_id,
                                 sender_id: header.originator,
-                                timestamp,
+                                timestamp: timestamp / 1_000,
                                 message_type: 6,
                                 protocol_message_id: None,
                                 content: plain,
