@@ -1,7 +1,5 @@
 package com.rezvani.mesh.radio
 
-import java.util.concurrent.ConcurrentHashMap
-
 /**
  * Application-layer fragmentation + reassembly for GATT.
  *
@@ -27,7 +25,9 @@ object BleFragmenter {
     const val MAGIC: Byte = 0xF0.toByte()
     const val HEADER = 8
     private const val ATT_OVERHEAD = 3   // opcode + attribute handle
-    private const val MIN_USABLE = 20    // floor when MTU is unknown/tiny
+    private const val MIN_MTU = 23
+    private const val MAX_MTU = 517
+    const val MAX_WRITE_BYTES = 512 // GATT attribute value limit
 
     /**
      * Largest logical packet that can be fragmented and successfully reassembled.
@@ -51,9 +51,8 @@ object BleFragmenter {
     /**
      * Ceiling on the fragment count.
      *
-     * Matches [BleReassembler]'s `maxFragments`. Chosen so a full 64 KiB
-     * packet always fits even at the smallest usable MTU, where a fragment
-     * carries only 12 payload bytes.
+     * Matches [BleReassembler]'s maxFragments. At MTU 23 the
+     * ceiling permits 49,152 payload bytes, not the full 64 KiB.
      */
     const val MAX_FRAGMENTS = 4_096
 
@@ -65,6 +64,12 @@ object BleFragmenter {
      */
     fun canFragment(packetSize: Int): Boolean = packetSize in 1..MAX_PACKET_BYTES
 
+    fun maxWriteBytes(mtu: Int): Int = minOf(MAX_WRITE_BYTES, mtu.coerceIn(MIN_MTU, MAX_MTU) - ATT_OVERHEAD)
+
+    fun maxPacketBytes(mtu: Int): Int = minOf(MAX_PACKET_BYTES, (maxWriteBytes(mtu) - HEADER) * MAX_FRAGMENTS)
+
+    fun canFragment(packetSize: Int, mtu: Int): Boolean = packetSize in 1..maxPacketBytes(mtu)
+
     /**
      * Split a full packet into MTU-sized fragments.
      *
@@ -74,10 +79,9 @@ object BleFragmenter {
      * even if a future caller forgets.
      */
     fun fragment(packet: ByteArray, mtu: Int, msgId: Int): List<ByteArray> {
-        if (!canFragment(packet.size)) return emptyList()
+        if (!canFragment(packet.size, mtu)) return emptyList()
 
-        val usable = (mtu - ATT_OVERHEAD).coerceAtLeast(MIN_USABLE)
-        val chunkSize = (usable - HEADER).coerceAtLeast(1)
+        val chunkSize = maxWriteBytes(mtu) - HEADER
         val total = ((packet.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
         // Belt and braces: at the minimum chunk size an oversized packet could
         // still exceed the fragment ceiling, and `total` is written as a u16.
@@ -103,8 +107,8 @@ object BleFragmenter {
 }
 
 /**
- * Reassembly buffer. One instance per RadioController. Bounded to resist
- * memory exhaustion from incomplete or hostile fragment streams.
+ * Single bounded receive buffer shared by the GATT server. All mutation,
+ * admission, expiry and completion are serialized so capacity is a hard limit.
  */
 class BleReassembler(
     private val maxInFlight: Int = 8,
@@ -112,70 +116,71 @@ class BleReassembler(
     private val maxFragments: Int = BleFragmenter.MAX_FRAGMENTS,
     private val maxPacketBytes: Int = BleFragmenter.MAX_PACKET_BYTES
 ) {
+    data class Result(val accepted: Boolean, val packet: ByteArray? = null)
+
+    private data class Key(val sender: String, val msgId: Int)
     private class Partial(
         val total: Int,
         val chunks: Array<ByteArray?>,
         var received: Int,
         var byteCount: Int,
-        val firstSeen: Long
+        var lastProgress: Long
     )
+    private val partials = mutableMapOf<Key, Partial>()
 
-    // key = "senderAddr|msgId"
-    private val partials = ConcurrentHashMap<String, Partial>()
+    fun offer(sender: String, data: ByteArray): ByteArray? = accept(sender, data).packet
 
-    /**
-     * Feed a received GATT write.
-     *  - returns the fully reassembled packet when the last fragment arrives,
-     *  - returns the input unchanged if it is not a fragment (back-compat),
-     *  - returns null while a message is still incomplete or on a dropped frag.
-     */
-    fun offer(sender: String, data: ByteArray): ByteArray? {
-        if (data.size < BleFragmenter.HEADER || data[0] != BleFragmenter.MAGIC) {
-            return data // not a fragment; pass straight through
+    /** Distinguish an accepted incomplete fragment from a rejected write. */
+    @Synchronized
+    fun accept(sender: String, data: ByteArray): Result {
+        if (data.isEmpty() || data.size > BleFragmenter.MAX_WRITE_BYTES) return Result(false)
+        val now = System.nanoTime() / 1_000_000L
+        partials.entries.removeAll { now - it.value.lastProgress >= timeoutMs }
+        if (data[0] != BleFragmenter.MAGIC) {
+            return if (data.size <= maxPacketBytes) Result(true, data) else Result(false)
         }
+        if (data.size <= BleFragmenter.HEADER || data[1] != 0.toByte()) return Result(false)
 
         val msgId = ((data[2].toInt() and 0xFF) shl 8) or (data[3].toInt() and 0xFF)
         val index = ((data[4].toInt() and 0xFF) shl 8) or (data[5].toInt() and 0xFF)
         val total = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
-        if (total == 0 || total > maxFragments || index >= total) return null
+        if (total !in 1..minOf(maxFragments, maxPacketBytes) || index >= total) return Result(false)
 
-        purgeExpired()
-
-        val key = "$sender|$msgId"
+        val key = Key(sender, msgId)
         val chunk = data.copyOfRange(BleFragmenter.HEADER, data.size)
-
-        val partial = partials.getOrPut(key) {
-            if (partials.size >= maxInFlight) evictOldest()
-            Partial(total, arrayOfNulls(total), 0, 0, System.currentTimeMillis())
+        val partial = partials[key] ?: run {
+            if (partials.size >= maxInFlight || chunk.size > maxPacketBytes) return Result(false)
+            Partial(total, arrayOfNulls(total), 0, 0, now).also { partials[key] = it }
         }
 
-        if (partial.total != total) { partials.remove(key); return null } // inconsistent
-        if (partial.chunks[index] != null) return null                     // duplicate
-        if (partial.byteCount + chunk.size > maxPacketBytes) {
+        if (partial.total != total) return Result(false)
+        val previous = partial.chunks[index]
+        if (previous != null) return Result(previous.contentEquals(chunk))
+        if (chunk.size > maxPacketBytes - partial.byteCount) {
             partials.remove(key)
-            return null
+            return Result(false)
         }
         partial.chunks[index] = chunk
         partial.byteCount += chunk.size
         partial.received++
+        partial.lastProgress = now
 
-        if (partial.received == partial.total) {
-            partials.remove(key)
-            val size = partial.chunks.sumOf { it?.size ?: 0 }
-            val out = ByteArray(size)
-            var o = 0
-            for (c in partial.chunks) { c!!.copyInto(out, o); o += c.size }
-            return out
+        if (partial.received != partial.total) return Result(true)
+        partials.remove(key)
+        val packet = ByteArray(partial.byteCount)
+        var offset = 0
+        for (c in partial.chunks) {
+            c!!.copyInto(packet, offset)
+            offset += c.size
         }
-        return null
+        return Result(true, packet)
     }
 
-    private fun purgeExpired() {
-        val now = System.currentTimeMillis()
-        partials.entries.removeAll { now - it.value.firstSeen > timeoutMs }
+    @Synchronized
+    fun clearPeer(sender: String) {
+        partials.keys.removeAll { it.sender == sender }
     }
 
-    private fun evictOldest() {
-        partials.entries.minByOrNull { it.value.firstSeen }?.let { partials.remove(it.key) }
-    }
+    @Synchronized
+    fun clear() = partials.clear()
 }
