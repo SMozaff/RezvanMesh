@@ -180,7 +180,8 @@ impl MeshEngine {
         // Nested verified envelopes use the private path and consume no extra slot.
         const MAX_INGRESS_PER_TICK: u16 = 1024;
         if self.ingress_packets >= MAX_INGRESS_PER_TICK
-            || raw_packet.len() > MeshPacketHeader::SIZE + u16::MAX as usize + MESH_PACKET_SIGNATURE_LEN
+            || raw_packet.len()
+                > MeshPacketHeader::SIZE + u16::MAX as usize + MESH_PACKET_SIGNATURE_LEN
         {
             return (None, Vec::new());
         }
@@ -511,7 +512,8 @@ impl MeshEngine {
                 self.seen_unsigned(fingerprint)
             } else {
                 // All remaining relay candidates passed signature verification.
-                self.routing.seen_and_record(header.originator, header.sequence)
+                self.routing
+                    .seen_and_record(header.originator, header.sequence)
             };
             if duplicate {
                 // Already relayed this exact (originator, sequence) before
@@ -608,7 +610,9 @@ impl MeshEngine {
         } else {
             // A previously evicted announcement must still pass the signed
             // sequence window before it can update key material.
-            if self.routing.seen_and_record(header.originator, header.sequence)
+            if self
+                .routing
+                .seen_and_record(header.originator, header.sequence)
                 || !self.sessions.register_peer_keys(&header.originator, bundle)
             {
                 return (None, Vec::new());
@@ -2298,10 +2302,14 @@ mod phase03_ingress_tests {
         let bundle = sender.key_bundle();
         let packet = sender.build_signed_packet(0x05, 8, &[0; 8], &bundle);
         let (_, first) = receiver.process_incoming(&packet, -60, 1);
-        assert!(first.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+        assert!(first
+            .iter()
+            .any(|a| matches!(a, Action::SendBlePacket { .. })));
         receiver.discovery_seen.clear();
         let (_, replay) = receiver.process_incoming(&packet, -60, 2);
-        assert!(!replay.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+        assert!(!replay
+            .iter()
+            .any(|a| matches!(a, Action::SendBlePacket { .. })));
     }
 
     #[test]

@@ -1176,14 +1176,10 @@ mod phase03_admission_tests {
 
     #[test]
     fn peer_capacity_rejects_new_keys_but_allows_refresh() {
-        let mut manager = SessionManager::new(
-            Box::new(SodiumCryptoProvider),
-            generate_identity(&[71; 32]),
-        );
-        let mut other = SessionManager::new(
-            Box::new(SodiumCryptoProvider),
-            generate_identity(&[72; 32]),
-        );
+        let mut manager =
+            SessionManager::new(Box::new(SodiumCryptoProvider), generate_identity(&[71; 32]));
+        let mut other =
+            SessionManager::new(Box::new(SodiumCryptoProvider), generate_identity(&[72; 32]));
         let bundle = other.key_bundle();
         for n in 0..MAX_PEER_KEYS {
             let peer = (n as u64).to_be_bytes();

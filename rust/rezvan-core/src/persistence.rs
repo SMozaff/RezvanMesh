@@ -239,7 +239,10 @@ mod tests {
             .unwrap()
             .set_len(MAX_STATE_BYTES as u64 + 1)
             .unwrap();
-        assert!(matches!(load(&path, &[1; 32]), Err(PersistError::InvalidState)));
+        assert!(matches!(
+            load(&path, &[1; 32]),
+            Err(PersistError::InvalidState)
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

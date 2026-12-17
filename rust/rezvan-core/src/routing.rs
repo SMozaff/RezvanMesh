@@ -152,7 +152,11 @@ impl RoutingTable {
         let set = self.relayed_seen.entry(originator).or_default();
         if let Some(highest) = set.iter().copied().reduce(|a, b| {
             let delta = b.wrapping_sub(a);
-            if delta != 0 && delta < (1 << 31) { b } else { a }
+            if delta != 0 && delta < (1 << 31) {
+                b
+            } else {
+                a
+            }
         }) {
             let forward = sequence.wrapping_sub(highest);
             if forward == 0 || forward >= (1 << 31) {
@@ -164,7 +168,8 @@ impl RoutingTable {
             }
         }
         set.insert(sequence);
-        self.relayed_seen_last_tick.insert(originator, self.current_tick);
+        self.relayed_seen_last_tick
+            .insert(originator, self.current_tick);
         false
     }
 
@@ -756,11 +761,16 @@ impl RoutingTable {
             // recent serial range and never allocate an unbounded live set.
             if let Some(highest) = seqs.iter().copied().reduce(|a, b| {
                 let delta = b.wrapping_sub(a);
-                if delta != 0 && delta < (1 << 31) { b } else { a }
+                if delta != 0 && delta < (1 << 31) {
+                    b
+                } else {
+                    a
+                }
             }) {
                 seqs.retain(|seq| highest.wrapping_sub(*seq) < 128);
                 self.relayed_seen.insert(node, seqs.into_iter().collect());
-                self.relayed_seen_last_tick.insert(node, ticks.get(&node).copied().unwrap_or(0));
+                self.relayed_seen_last_tick
+                    .insert(node, ticks.get(&node).copied().unwrap_or(0));
             }
         }
     }
@@ -1294,6 +1304,9 @@ mod phase03_replay_tests {
             }
         }
         assert!(routes.relayed_seen.len() <= MAX_TRACKED_ORIGINATORS);
-        assert!(routes.relayed_seen.values().all(|window| window.len() <= 128));
+        assert!(routes
+            .relayed_seen
+            .values()
+            .all(|window| window.len() <= 128));
     }
 }
