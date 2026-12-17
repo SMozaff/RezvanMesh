@@ -34,7 +34,9 @@ impl Line {
 
     // Deliver directed packets only across actual physical links.
     fn adjacent(&self, from: usize, to: usize) -> bool {
-        self.edges.iter().any(|&(a, b)| (a == from && b == to) || (a == to && b == from))
+        self.edges
+            .iter()
+            .any(|&(a, b)| (a == from && b == to) || (a == to && b == from))
     }
 
     fn deliver(&mut self, from: usize, actions: Vec<Action>, timestamp: u64) {
@@ -190,7 +192,9 @@ fn phase02_ring_routes_and_acknowledges_across_multiple_hops() {
     let a = ring.engines[0].node_id();
     let d = ring.engines[3].node_id();
     let route = ring.engines[0].routing.get_best_route(&d).unwrap();
-    assert!(route.next_hop == ring.engines[1].node_id() || route.next_hop == ring.engines[4].node_id());
+    assert!(
+        route.next_hop == ring.engines[1].node_id() || route.next_hop == ring.engines[4].node_id()
+    );
     let id = [0xD1; 16];
     let actions = ring.engines[0].send_message_v1(&d, id, 61_000, 0, BODY);
     ring.deliver(0, actions, 61_000_000);
@@ -215,7 +219,14 @@ fn phase02_star_partition_ages_and_reconverges() {
     star.edges = edges;
     star.advance(241, 90);
     let hub = star.engines[0].node_id();
-    assert_eq!(star.engines[1].routing.get_best_route(&leaf).unwrap().next_hop, hub);
+    assert_eq!(
+        star.engines[1]
+            .routing
+            .get_best_route(&leaf)
+            .unwrap()
+            .next_hop,
+        hub
+    );
     let actions = star.engines[1].send_message_v1(&leaf, [0xE2; 16], 331_000, 0, BODY);
     star.deliver(1, actions, 331_000_000);
     assert_eq!(star.messages.len(), 1);

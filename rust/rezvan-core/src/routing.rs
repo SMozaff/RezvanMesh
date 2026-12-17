@@ -305,7 +305,11 @@ impl RoutingTable {
         rssi: i32,
         hops: u8,
     ) -> bool {
-        if destination == self.node_id || destination == via || via == self.node_id || !(2..=8).contains(&hops) {
+        if destination == self.node_id
+            || destination == via
+            || via == self.node_id
+            || !(2..=8).contains(&hops)
+        {
             return false;
         }
         let Some(link) = self
@@ -328,9 +332,9 @@ impl RoutingTable {
         {
             return false;
         }
-        let metric = link.metric.saturating_add(
-            compute_hop_penalty(quality, 1.0).saturating_mul(u32::from(hops - 1)),
-        );
+        let metric = link
+            .metric
+            .saturating_add(compute_hop_penalty(quality, 1.0).saturating_mul(u32::from(hops - 1)));
         let entries = self.routes.entry(destination).or_default();
         if let Some(entry) = entries.iter_mut().find(|entry| entry.next_hop == via) {
             entry.metric = metric;
