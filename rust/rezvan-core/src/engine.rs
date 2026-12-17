@@ -556,9 +556,14 @@ impl MeshEngine {
         if !self.crypto.verify(&public, &packet[..end], &signature) {
             return (None, Vec::new());
         }
-        if self.discovery_seen.contains(&signature)
-            || !self.sessions.register_peer_keys(&header.originator, bundle)
-        {
+        let already_seen = self.discovery_seen.contains(&signature);
+        if already_seen {
+            // A second authenticated path can supply an alternate route.
+            // Never re-register an old bundle or forward it a second time.
+            if self.sessions.peer_ed25519_identity(&header.originator) != Some(public) {
+                return (None, Vec::new());
+            }
+        } else if !self.sessions.register_peer_keys(&header.originator, bundle) {
             return (None, Vec::new());
         }
         // A signed relay announcement is a routing hint. Only use a relay
@@ -592,6 +597,9 @@ impl MeshEngine {
                 self.discovery_routes
                     .push_back((header.originator, via, sequence));
             }
+        }
+        if already_seen {
+            return (None, Vec::new());
         }
         if self.discovery_seen.len() >= 1024 {
             self.discovery_seen.pop_front();

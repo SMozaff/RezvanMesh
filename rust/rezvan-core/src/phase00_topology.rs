@@ -204,6 +204,18 @@ fn phase02_ring_routes_and_acknowledges_across_multiple_hops() {
     let ack = ring.engines[3].build_received_ack(&a, id, 61_001);
     ring.deliver(3, ack, 61_001_000);
     assert_eq!(ring.receipts, vec![(0, id, d)]);
+
+    // Remove the selected first hop and allow stale routes to expire.
+    let first = ring.engines[0].routing.get_best_route(&d).unwrap().next_hop;
+    let first_index = ring.engines.iter().position(|engine| engine.node_id() == first).unwrap();
+    ring.edges.retain(|&(a, b)| !((a == 0 && b == first_index) || (b == 0 && a == first_index)));
+    ring.advance(61, 180);
+    let alternate = ring.engines[0].routing.get_best_route(&d).unwrap().next_hop;
+    assert_ne!(alternate, first);
+    let actions = ring.engines[0].send_message_v1(&d, [0xD2; 16], 241_000, 0, BODY);
+    ring.deliver(0, actions, 241_000_000);
+    assert_eq!(ring.messages.len(), 2);
+    assert_eq!(ring.messages[1].0, 3);
 }
 
 #[test]
