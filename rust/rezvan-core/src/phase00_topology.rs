@@ -207,8 +207,13 @@ fn phase02_ring_routes_and_acknowledges_across_multiple_hops() {
 
     // Remove the selected first hop and allow stale routes to expire.
     let first = ring.engines[0].routing.get_best_route(&d).unwrap().next_hop;
-    let first_index = ring.engines.iter().position(|engine| engine.node_id() == first).unwrap();
-    ring.edges.retain(|&(a, b)| !((a == 0 && b == first_index) || (b == 0 && a == first_index)));
+    let first_index = ring
+        .engines
+        .iter()
+        .position(|engine| engine.node_id() == first)
+        .unwrap();
+    ring.edges
+        .retain(|&(a, b)| !((a == 0 && b == first_index) || (b == 0 && a == first_index)));
     ring.advance(61, 180);
     let alternate = ring.engines[0].routing.get_best_route(&d).unwrap().next_hop;
     assert_ne!(alternate, first);
