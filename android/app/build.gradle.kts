@@ -75,6 +75,10 @@ android {
             buildConfigField("boolean", "DEBUG_INJECT_PEERS",  "false")
         }
         debug {
+            // Qualification only: compare unsigned APKs without a runner-generated debug key.
+            if (providers.gradleProperty("phase00UnsignedDebug").orNull == "true") {
+                signingConfig = null
+            }
             isDebuggable       = true
             applicationIdSuffix  = ".debug"
             versionNameSuffix    = "-debug"

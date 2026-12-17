@@ -37,3 +37,17 @@ The repository's existing wrapper JAR bytes were fetched and independently hashe
 - Remove tracked prebuilt Rust binaries after local/release source-build path is verified and approved.
 - Run two independently clean builds and compare native and unsigned APK digests. Current debug build timestamp and signing keys may create nondeterminism, so a single debug APK equality check is not bitwise reproducibility. Release qualification remains separate.
 - Physical device testing, branch protection, owner scope decisions, and Phase 00 closure remain outstanding.
+
+## Verified PR #7 CI evidence
+
+PR head `76e554dd35d8bbfd175cf4c2a2f1a44b1b18aaee`, tested merge `c2ee03c3eee1c332bcdc2240465f79af2d27cadf`, [run 49941694361](https://github.com/SMozaff/RezvanMesh/actions/runs/49941694361): all four jobs passed. Independently downloaded both artifacts and recalculated SHA-256 against GitHub metadata:
+- Provenance archive 17063834761: `4a27730ca100394fb996a4558bbd4a5be1731bf72ef419725d979dcb47dd33b2`.
+- APK archive 17064133980: `fcc7bc0c442bc126f082e713f783255a0640e191577fad2f467aaaad186e1e75`.
+
+APK SHA-256 `f419679d6546cb92e94806a3b166867675a15ea3e60952f590d19b44e0d2b209` (33,094,700 bytes), matched downloaded APK bytes. Native snapshots and APK manifest match; recalculated both APK entry hashes:
+- arm64-v8a: `0d4a8374b07bb4de2d8d9aa0fbb34285e2daed8762612b5b65e3591934a6265c` (1,838,168 bytes).
+- armeabi-v7a: `564c029873807cf0a4694af7f638582c4cc88c595271851747b7a4bd38d648b6` (1,359,844 bytes).
+
+Actual runtime: Rust/cargo 1.100.1, cargo-ndk 4.1.2, Gradle 8.9, NDK r30 30.0.16248370. Requested setup-java 17.0.21+2 yielded actual Temurin **17.0.21.1+2** per toolchain report. This discrepancy must not be described as exact Java version pinning. New experiment asserts the actual observed runtime patch before build. Runner Ubuntu 26.04.1, image 20261129.15.1. This validates fresh source-to-APK byte provenance; reproducibility across runners is still a separate test. PR #7 was open when checked.
+
+Subsequent repository check: PR #6 and PR #7 merged. Main commit `74af6a8d3c204448276e04a68604145a136b1a97` has tree `942c220a19540a2a5ab1cb9b2edff7c7f2d77451`, identical to PR #7 head tree. The previously verified PR run is not a substitute for checking subsequent main CI.

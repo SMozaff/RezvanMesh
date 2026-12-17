@@ -1,0 +1,240 @@
+name: Phase 00 — Android qualification experiments
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/phase00-android-qualification.yml'
+      - 'scripts/phase00_*'
+      - 'scripts/tests/test_phase00_*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-candidate:
+    name: Android — candidate dependency integrity and audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: 'temurin'
+          java-version: '17.0.21+2'
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk (locked)
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Select pinned NDK
+        run: |
+          set -euo pipefail
+          NDK_PATH="$ANDROID_HOME/ndk/30.0.16248370"
+          test -f "$NDK_PATH/source.properties"
+          grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*30\.0\.16248370[[:space:]]*$' "$NDK_PATH/source.properties"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Verify Gradle wrapper JAR
+        run: |
+          echo 'cb0da6751c2b753a16ac168bb354870ebb1e162e9083f116729cec9c781156b8  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
+          test -z "$(git status --porcelain)"
+          chmod +x gradlew
+          java -version 2>&1 | grep -F 'Temurin-17.0.21.1+2'
+
+      - name: Record clean-build toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rezvan-provenance"
+          {
+            git rev-parse HEAD
+            git status --porcelain
+            rustc -Vv
+            cargo -V
+            cargo ndk --version
+            java -version
+            ./gradlew --version
+            cat "$ANDROID_NDK_HOME/source.properties"
+            cat /etc/os-release
+            printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+          } 2>&1 | tee "$RUNNER_TEMP/rezvan-provenance/toolchain.txt"
+
+      - name: Generate fresh Rust libraries (no binary or target fallback)
+        run: |
+          set -euo pipefail
+          rm -f android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a}/librezvan_core.so
+          bash scripts/build_rust.sh
+          python3 scripts/verify_native_provenance.py snapshot "$RUNNER_TEMP/rezvan-provenance/native-input.json"
+
+      - name: Generate resolved dependency inventory (actual versions)
+        env:
+          PHASE00_DEPENDENCIES_JSON: ${{ runner.temp }}/rezvan-provenance/resolved-dependencies.json
+        run: ./gradlew --no-build-cache -I scripts/phase00_resolved_dependencies.init.gradle phase00ResolvedDependencies
+
+      - name: Test OSV audit fail-closed paths
+        run: python3 -m unittest discover -s scripts/tests -p test_phase00_osv_audit.py
+
+      - name: Scan resolved Android and plugin dependencies
+        run: python3 scripts/phase00_osv_audit.py "$RUNNER_TEMP/rezvan-provenance/resolved-dependencies.json" "$RUNNER_TEMP/rezvan-provenance/osv-report.json"
+
+      # Always attempt metadata generation after an advisory finding, but do
+      # not hide the failed scan. The result remains a candidate for review.
+      - name: Bootstrap checksums only
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          test ! -f gradle/verification-metadata.xml
+          ./gradlew --no-build-cache --write-verification-metadata sha256 :android:app:testDebugUnitTest :android:app:assembleDebug
+          cp gradle/verification-metadata.xml "$RUNNER_TEMP/rezvan-provenance/checksum-candidate.xml"
+
+      - name: Bootstrap signature metadata and export candidate keys
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/rezvan-provenance/checksum-candidate.xml"
+          ./gradlew --no-build-cache --write-verification-metadata pgp,sha256 --export-keys :android:app:testDebugUnitTest :android:app:assembleDebug
+          cp gradle/verification-metadata.xml "$RUNNER_TEMP/rezvan-provenance/signature-candidate.xml"
+          for keyring in gradle/verification-keyring.{gpg,keys}; do
+            if [[ -f "$keyring" ]]; then cp "$keyring" "$RUNNER_TEMP/rezvan-provenance/"; fi
+          done
+
+      - name: Trial strict verification of generated candidate (not trust approval)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/rezvan-provenance/signature-candidate.xml"
+          GRADLE_USER_HOME="$RUNNER_TEMP/strict-gradle-home" ./gradlew --no-build-cache --rerun-tasks --dependency-verification strict :android:app:testDebugUnitTest :android:app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/rezvan-provenance/strict-trial.log"
+
+      - name: Upload candidate metadata, audit and raw toolchain evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: phase00-android-dependency-candidate
+          path: ${{ runner.temp }}/rezvan-provenance/
+          if-no-files-found: error
+
+  independent-build:
+    name: Android — independent clean unsigned build ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [a, b]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: 'temurin'
+          java-version: '17.0.21+2'
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk (locked)
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Select pinned NDK
+        run: |
+          set -euo pipefail
+          NDK_PATH="$ANDROID_HOME/ndk/30.0.16248370"
+          test -f "$NDK_PATH/source.properties"
+          grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*30\.0\.16248370[[:space:]]*$' "$NDK_PATH/source.properties"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Verify Gradle wrapper JAR
+        run: |
+          echo 'cb0da6751c2b753a16ac168bb354870ebb1e162e9083f116729cec9c781156b8  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
+          test -z "$(git status --porcelain)"
+          chmod +x gradlew
+          java -version 2>&1 | grep -F 'Temurin-17.0.21.1+2'
+
+      - name: Record clean-build toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rezvan-provenance"
+          {
+            git rev-parse HEAD
+            git status --porcelain
+            rustc -Vv
+            cargo -V
+            cargo ndk --version
+            java -version
+            ./gradlew --version
+            cat "$ANDROID_NDK_HOME/source.properties"
+            cat /etc/os-release
+            printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+          } 2>&1 | tee "$RUNNER_TEMP/rezvan-provenance/toolchain.txt"
+
+      - name: Generate fresh Rust libraries (no binary or target fallback)
+        run: |
+          set -euo pipefail
+          rm -f android/app/src/main/jniLibs/{arm64-v8a,armeabi-v7a}/librezvan_core.so
+          bash scripts/build_rust.sh
+          python3 scripts/verify_native_provenance.py snapshot "$RUNNER_TEMP/rezvan-provenance/native-input.json"
+
+      - name: Assemble unsigned debug APK for qualification only
+        run: ./gradlew --no-build-cache -Pphase00UnsignedDebug=true :android:app:assembleDebug
+
+      - name: Check APK and preserve independent provenance
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(android/app/build/outputs/apk/debug/*-unsigned.apk)
+          test "${#apks[@]}" -eq 1
+          python3 scripts/verify_native_provenance.py verify "$RUNNER_TEMP/rezvan-provenance/native-input.json" "${apks[0]}" "$RUNNER_TEMP/rezvan-provenance/apk-provenance.json"
+          cp "${apks[0]}" "$RUNNER_TEMP/rezvan-provenance/qualification-unsigned.apk"
+
+      - name: Upload independent build
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: phase00-clean-build-${{ matrix.run }}
+          path: ${{ runner.temp }}/rezvan-provenance/
+          if-no-files-found: error
+
+  compare:
+    name: Android — compare independent artifact hashes
+    needs: independent-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: phase00-clean-build-*
+          path: qualification-inputs
+      - name: Compare exact SHA-256 and ZIP entry contents
+        run: python3 scripts/phase00_compare_builds.py qualification-inputs/phase00-clean-build-a qualification-inputs/phase00-clean-build-b comparison.json
+      - name: Upload comparison report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: phase00-build-comparison
+          path: comparison.json
+          if-no-files-found: error

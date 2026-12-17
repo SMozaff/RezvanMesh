@@ -14,6 +14,7 @@
 | Baseline contracts | [Architecture and protocol snapshot](PHASE_00_BASELINE_CONTRACTS.md) |
 | Evidence | [Evidence policy](../verification/PHASE_00_EVIDENCE.md) |
 | Next phase | Phase 01 held until a reviewed PASS |
+| Owner decisions | [Recorded scope and narrow hardware deferral](PHASE_00_OWNER_DECISIONS.md) |
 
 ## Mission and boundaries
 
@@ -60,7 +61,9 @@ Tests P00-T01/T02 that intentionally fail on baseline belong to an explicit char
 | REQ-00-07 | Qualification | Approved test matrix, no fabricated evidence, explicitly blocked missing hardware; no unauthorized production deployment |
 | REQ-00-08 | Governance | Required build/test/advisory gates and documented review/exception policy; no force-push to main, no merge before review |
 
-### Owner decisions — not assumed
+### Owner decisions — see recorded approvals
+
+The separate [decision record](PHASE_00_OWNER_DECISIONS.md) captures actual owner selections. The list below remains the original decision checklist; unrecorded decisions remain pending.
 
 - DEC-00-01: v1 scope: propose authenticated direct/multihop messaging, channels, emergency and durable queues as core. Explicitly decide voice, attachments and identity recovery (mandatory/deferred).
 - DEC-00-02: supported API/OEM/ABI and available lab devices; propose current API 26+ on ARM only as build compatibility, not qualified support. Identify minimum two, three and five Android devices for test topologies.
@@ -103,10 +106,10 @@ Kickoff changes documentation only; no app, database, crypto, protocol or releas
 - [x] Pin baseline and verify historical CI metadata.
 - [x] Reconcile static audit register and inventory source-tree build configuration.
 - [x] Draft execution specification and exact-commit evidence standards.
-- [ ] Obtain actual regressions for P00-T01/P00-T02 or evidence-supported refutation.
+- [x] Obtain actual baseline characterization evidence for P00-T01/P00-T02 (see verification documents; defects remain unfixed).
 - [ ] Complete reviewed product requirements, threat model, architecture/protocol specs and ADRs.
 - [ ] Capture fresh build and advisory evidence, lock/pin reproducible environment, prove mandatory gates.
-- [ ] Approve hardware matrix and scope; perform available baseline measurements or owner-approved scoped deferral.
+- [ ] Approve exact supported hardware matrix; v1 scope and Phase 00-only physical measurement deferral now explicitly recorded. No devices or physical results available.
 - [ ] Publish closure report with exact candidate SHA, evidence links, approvals and residual risk.
 - [ ] Review and accept Phase 00 PASS.
 
