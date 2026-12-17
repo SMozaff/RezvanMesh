@@ -449,7 +449,10 @@ impl SessionManager {
     /// epoch_key(32) = 164 bytes. Also converges our own epoch key toward
     /// theirs if theirs is further along (see `converge_epoch_key`).
     pub fn register_peer_keys(&mut self, peer: &NodeId, bundle: &[u8]) -> bool {
-        if self.revoked_peers.contains(peer) || self.changed_peers.contains(peer) || bundle.len() < 164 {
+        if self.revoked_peers.contains(peer)
+            || self.changed_peers.contains(peer)
+            || bundle.len() < 164
+        {
             return false;
         }
         let mut olm_id = [0u8; 32];
@@ -475,9 +478,14 @@ impl SessionManager {
         }
 
         if self.expired_peers.contains(peer) {
-            let fresh = self.peer_keys.get(peer)
-                .map(|old| old.one_time.as_bytes() != &ot).unwrap_or(false);
-            if !fresh { return false; }
+            let fresh = self
+                .peer_keys
+                .get(peer)
+                .map(|old| old.one_time.as_bytes() != &ot)
+                .unwrap_or(false);
+            if !fresh {
+                return false;
+            }
             self.expired_peers.remove(peer);
         }
 
@@ -527,7 +535,10 @@ impl SessionManager {
     // --- message encryption -------------------------------------------------
 
     pub fn encrypt(&mut self, peer: &NodeId, plaintext: &[u8]) -> Result<Vec<u8>, SessionError> {
-        if self.revoked_peers.contains(peer) || self.changed_peers.contains(peer) || self.expired_peers.contains(peer) {
+        if self.revoked_peers.contains(peer)
+            || self.changed_peers.contains(peer)
+            || self.expired_peers.contains(peer)
+        {
             return Err(SessionError::NoPeerKeys);
         }
         if !self.sessions.contains_key(peer) {
@@ -572,9 +583,12 @@ impl SessionManager {
 
     /// Expire local ratchets; a fresh peer bundle is required for recovery.
     pub fn expire_sessions(&mut self, now: u64, max_age_ms: u64) {
-        let expired: Vec<_> = self.session_created_ms.iter()
+        let expired: Vec<_> = self
+            .session_created_ms
+            .iter()
             .filter(|(_, created)| now.saturating_sub(**created) >= max_age_ms)
-            .map(|(peer, _)| *peer).collect();
+            .map(|(peer, _)| *peer)
+            .collect();
         for peer in expired {
             self.sessions.remove(&peer);
             self.alternate_sessions.remove(&peer);
@@ -594,7 +608,10 @@ impl SessionManager {
     }
 
     pub fn decrypt(&mut self, peer: &NodeId, wire: &[u8]) -> Result<Vec<u8>, SessionError> {
-        if self.revoked_peers.contains(peer) || self.changed_peers.contains(peer) || self.expired_peers.contains(peer) {
+        if self.revoked_peers.contains(peer)
+            || self.changed_peers.contains(peer)
+            || self.expired_peers.contains(peer)
+        {
             return Err(SessionError::NoPeerKeys);
         }
         let olm = decode_olm(wire)?;
@@ -610,9 +627,13 @@ impl SessionManager {
         }
         match olm {
             OlmMessage::PreKey(prekey) => {
-                let identity = self.peer_keys.get(peer)
-                    .ok_or(SessionError::NoPeerKeys)?.olm_identity;
-                let result = self.account
+                let identity = self
+                    .peer_keys
+                    .get(peer)
+                    .ok_or(SessionError::NoPeerKeys)?
+                    .olm_identity;
+                let result = self
+                    .account
                     .create_inbound_session(SessionConfig::version_1(), identity, &prekey)
                     .map_err(|e| SessionError::Olm(e.to_string()))?;
                 // Concurrent outbound creation can leave two valid sessions.
@@ -702,7 +723,10 @@ impl SessionManager {
 
         let mut alternate_pickles = Vec::new();
         for (peer, session) in &self.alternate_sessions {
-            alternate_pickles.push((*peer, serde_json::to_string(&session.pickle()).map_err(|e| e.to_string())?));
+            alternate_pickles.push((
+                *peer,
+                serde_json::to_string(&session.pickle()).map_err(|e| e.to_string())?,
+            ));
         }
         alternate_pickles.sort_by_key(|(peer, _)| *peer);
         let mut revoked_peers: Vec<_> = self.revoked_peers.iter().copied().collect();
@@ -712,7 +736,11 @@ impl SessionManager {
             revoked_peers,
             expired_peers: self.expired_peers.iter().copied().collect(),
             changed_peers: self.changed_peers.iter().copied().collect(),
-            session_created_ms: self.session_created_ms.iter().map(|(p, t)| (*p, *t)).collect(),
+            session_created_ms: self
+                .session_created_ms
+                .iter()
+                .map(|(p, t)| (*p, *t))
+                .collect(),
             account_pickle,
             session_pickles,
             peer_keys,
@@ -745,7 +773,9 @@ impl SessionManager {
         let mut alternate_sessions = HashMap::new();
         for (peer, encoded) in &state.alternate_pickles {
             let pickle: SessionPickle = serde_json::from_str(encoded).map_err(|e| e.to_string())?;
-            if !sessions.contains_key(peer) { return Err("orphan alternate session".into()); }
+            if !sessions.contains_key(peer) {
+                return Err("orphan alternate session".into());
+            }
             alternate_sessions.insert(*peer, Session::from_pickle(pickle));
         }
         let revoked_peers: HashSet<_> = state.revoked_peers.iter().copied().collect();
@@ -803,8 +833,10 @@ impl SessionManager {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u64::MAX as u128) as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 // --- wire framing:  [ olm_type : 1 byte ][ ciphertext ... ] -----------------
