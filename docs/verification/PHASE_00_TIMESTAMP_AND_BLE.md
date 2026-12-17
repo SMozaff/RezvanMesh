@@ -32,3 +32,7 @@ Test exact boundary roundtrip and rejection/rollback; prove nonempty queue prese
 Command: `./gradlew :android:app:testDebugUnitTest --tests '*Phase00BleBoundariesTest'`.
 
 Phase 01 must implement explicit negotiated application packet/queue budgets, atomic logical admission, bounded reassembly and truthful failures; test concurrency, callbacks, malformed frames, retry, and actual Android transport before claiming fixes. No release or wire behavior intended to change in Phase 00.
+
+## PR #9 evidence
+
+[CI run 49944583919](https://github.com/SMozaff/RezvanMesh/actions/runs/49944583919), Rust job 153940971761: fmt and Clippy zero diagnostics, 16+61+86 ordinary tests passed, one migration test ignored in ordinary suite. The separate exact test printed `P00-T05 BASELINE_TIMESTAMP_UNITS v1=1700000000123 legacy=1700000000456000 expected_ms=1700000000456`. RZ-011 Rust baseline defect confirmed. The Android job 153941216314 failed during root buildscript resolution of Kotlin reflect/stdlib 1.9.23, annotations 13.0 and other artifacts before JVM tests. No Android characterization result inferred. Failed jobs rerun requested.
