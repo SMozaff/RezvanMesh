@@ -43,6 +43,47 @@ fun ChatDetailScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var messageText by remember { mutableStateOf("") }
+    val identity by viewModel.identity.collectAsState()
+    var showIdentity by remember { mutableStateOf(false) }
+    var confirmRevoke by remember { mutableStateOf(false) }
+    var confirmReset by remember { mutableStateOf(false) }
+    LaunchedEffect(conversationId) {
+        while (true) {
+            viewModel.refreshIdentity(conversationId)
+            kotlinx.coroutines.delay(3000)
+        }
+    }
+    if (showIdentity) {
+        AlertDialog(onDismissRequest = { showIdentity = false },
+            title = { Text("Peer identity") },
+            text = { Column {
+                Text(if (identity.changed) "Identity changed. Communication is blocked." else if (identity.verified) "Verified" else "Unverified")
+                Text(identity.fingerprint ?: "Signing key unavailable")
+                Text("Compare the full fingerprint with your contact through a trusted channel.")
+            } },
+            confirmButton = {
+                TextButton(enabled = identity.fingerprint != null && !identity.changed, onClick = {
+                    identity.fingerprint?.let { viewModel.verifyIdentity(conversationId, it) }
+                    showIdentity = false
+                }) { Text("Confirm comparison") }
+            },
+            dismissButton = { Row {
+                TextButton(onClick = { showIdentity = false; confirmReset = true }) { Text("Reset peer") }
+                TextButton(onClick = { showIdentity = false; confirmRevoke = true }) { Text("Revoke peer") }
+            } })
+    }
+    if (confirmReset) {
+        AlertDialog(onDismissRequest = { confirmReset = false }, title = { Text("Reset peer identity?") },
+            text = { Text("This removes the pinned session and permits a fresh announcement. Verify the fingerprint again before trusting the peer.") },
+            confirmButton = { TextButton(onClick = { viewModel.resetIdentity(conversationId); confirmReset = false }) { Text("Reset") } },
+            dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("Cancel") } })
+    }
+    if (confirmRevoke) {
+        AlertDialog(onDismissRequest = { confirmRevoke = false }, title = { Text("Revoke peer?") },
+            text = { Text("This blocks the peer and removes its local session.") },
+            confirmButton = { TextButton(onClick = { viewModel.revokeIdentity(conversationId); confirmRevoke = false }) { Text("Revoke") } },
+            dismissButton = { TextButton(onClick = { confirmRevoke = false }) { Text("Cancel") } })
+    }
 
     LaunchedEffect(conversationId) { viewModel.loadMessages(conversationId) }
     LaunchedEffect(messages.size) {
@@ -64,6 +105,11 @@ fun ChatDetailScreen(
                         text = contactName,
                         style = MaterialTheme.typography.titleMedium
                     )
+                },
+                actions = {
+                    TextButton(onClick = { viewModel.refreshIdentity(conversationId); showIdentity = true }) {
+                        Text(if (identity.changed) "Key changed" else if (identity.verified) "Verified" else "Verify")
+                    }
                 },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {

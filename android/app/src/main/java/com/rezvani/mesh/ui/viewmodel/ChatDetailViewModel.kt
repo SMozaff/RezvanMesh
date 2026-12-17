@@ -28,6 +28,50 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
     private val _sendError = MutableStateFlow<String?>(null)
     val sendError: StateFlow<String?> = _sendError.asStateFlow()
 
+    data class IdentityInfo(val fingerprint: String?, val changed: Boolean, val verified: Boolean)
+    private val _identity = MutableStateFlow(IdentityInfo(null, false, false))
+    val identity = _identity.asStateFlow()
+    private val identityPrefs = application.getSharedPreferences("peer_identity_verification", android.content.Context.MODE_PRIVATE)
+
+    private fun peerBytes(id: String): ByteArray? {
+        if (!id.matches(Regex("^[0-9a-f]{16}$"))) return null
+        return ByteArray(8) { id.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+    }
+
+    fun refreshIdentity(id: String) {
+        val peer = peerBytes(id) ?: return
+        val info = MeshServiceConnection.activeService?.peerIdentity(peer) ?: (null to false)
+        val fingerprint = info.first?.joinToString("") { "%02x".format(it) }
+        _identity.value = IdentityInfo(fingerprint, info.second,
+            fingerprint != null && identityPrefs.getString(id, null) == fingerprint && !info.second)
+    }
+
+    /** User confirms the full fingerprint through an independent channel. */
+    fun verifyIdentity(id: String, displayedFingerprint: String) {
+        refreshIdentity(id)
+        val current = _identity.value
+        if (!current.changed && current.fingerprint == displayedFingerprint) {
+            identityPrefs.edit().putString(id, displayedFingerprint).apply()
+            refreshIdentity(id)
+        }
+    }
+
+    fun resetIdentity(id: String) {
+        val peer = peerBytes(id) ?: return
+        if (MeshServiceConnection.activeService?.setPeerAllowed(peer, true) == true) {
+            identityPrefs.edit().remove(id).apply()
+            refreshIdentity(id)
+        }
+    }
+
+    fun revokeIdentity(id: String) {
+        val peer = peerBytes(id) ?: return
+        if (MeshServiceConnection.activeService?.setPeerAllowed(peer, false) == true) {
+            identityPrefs.edit().remove(id).apply()
+            refreshIdentity(id)
+        }
+    }
+
     fun loadMessages(conversationId: String) {
         viewModelScope.launch {
             messageRepo.getMessages(conversationId).collect {
