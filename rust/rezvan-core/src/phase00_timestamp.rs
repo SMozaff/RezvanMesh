@@ -55,12 +55,11 @@ fn phase00_timestamp_v1_and_legacy_characterization() {
     assert_eq!(message.sender_id, aid);
     assert_eq!(message.protocol_message_id, None);
     assert_eq!(message.content, b"legacy timestamp");
-    // BASELINE DEFECT: Android sends microseconds, legacy fallback returns
-    // them unchanged while the V1 path returns milliseconds.
-    assert_eq!(message.timestamp, RECEIVED_US);
-    assert_ne!(message.timestamp, RECEIVED_MS);
+    // Receive timestamps cross the engine boundary in microseconds;
+    // delivered message timestamps are milliseconds for every envelope.
+    assert_eq!(message.timestamp, RECEIVED_MS);
     println!(
-        "P00-T05 BASELINE_TIMESTAMP_UNITS v1={CREATED_MS} legacy={} expected_ms={RECEIVED_MS}",
+        "RZ-011 NORMALIZED_TIMESTAMP_UNITS v1={CREATED_MS} legacy={} expected_ms={RECEIVED_MS}",
         message.timestamp
     );
 }
