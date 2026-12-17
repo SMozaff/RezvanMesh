@@ -1,0 +1,15 @@
+import groovy.json.JsonSlurper
+
+def versions = new JsonSlurper().parse(new File(System.getenv('PHASE00_CANDIDATE')))
+gradle.beforeProject { project ->
+    if (project.path == ':') {
+        project.buildscript.configurations.matching { it.name == 'classpath' }.configureEach {
+            resolutionStrategy.eachDependency { details ->
+                def version = versions["${details.requested.group}:${details.requested.name}".toString()]
+                if (version != null) {
+                    details.useVersion(version)
+                }
+            }
+        }
+    }
+}
