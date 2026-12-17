@@ -818,3 +818,6 @@ mod registry_tests {
         REGISTRY.remove(b);
     }
 }
+
+#[cfg(test)]
+mod phase00_migration;

@@ -27,6 +27,7 @@ android {
     }
     namespace = "com.rezvani.mesh"
     compileSdk = 35
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "com.rezvani.mesh"
@@ -120,6 +121,14 @@ android {
         disable         += "MissingTranslation"
         disable         += "ExtraTranslation"
         checkReleaseBuilds = false
+    }
+}
+
+// Only the debug qualification APK preserves the source-built Rust JNI bytes
+// exactly. Release packaging retains its existing symbol-stripping policy.
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.packaging.jniLibs.keepDebugSymbols.add("**/librezvan_core.so")
     }
 }
 
