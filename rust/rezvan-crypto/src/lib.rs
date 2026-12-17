@@ -6,6 +6,17 @@ pub mod secure_store;
 pub mod sender_key;
 pub mod sign;
 
+/// SHA-256 over an ordered sequence of byte slices. Callers must use fixed
+/// lengths or explicit framing when boundaries are significant.
+pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
+
 /// Test-only helpers. Not compiled into release builds.
 #[cfg(test)]
 pub(crate) mod test_util;
@@ -142,15 +153,4 @@ mod olm_regression_test {
             "Bob must decrypt exactly what Alice sent"
         );
     }
-}
-
-/// SHA-256 over an ordered sequence of byte slices. Callers must use fixed
-/// lengths or explicit framing when boundaries are significant.
-pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    for part in parts {
-        hash.update(part);
-    }
-    hash.finalize().into()
 }
