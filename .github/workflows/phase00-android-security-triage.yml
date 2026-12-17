@@ -1,0 +1,73 @@
+name: Phase 00 — Android security triage
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/phase00-android-security-triage.yml'
+      - 'scripts/security/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  advisory-details:
+    name: Android — advisory ranges and candidate checksum review
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          run-id: 49943179357
+          artifact-ids: 17066906957
+          github-token: ${{ github.token }}
+          path: candidate
+          merge-multiple: true
+      - name: Test fail-closed triage logic
+        run: python3 -m unittest discover -s scripts/security -p test_triage_android.py
+      - name: Collect full exact advisory records and publisher checksum evidence
+        run: python3 scripts/security/triage_android.py candidate triage-output
+      - name: Upload triage evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: phase00-advisory-triage
+          path: triage-output/
+          if-no-files-found: error
+
+  dependency-paths:
+    name: Android — resolved parent dependency paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17.0.21+2'
+      - name: Verify pinned wrapper and observed JDK
+        run: |
+          echo 'cb0da6751c2b753a16ac168bb354870ebb1e162e9083f116729cec9c781156b8  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
+          java -version 2>&1 | grep -F 'Temurin-17.0.21.1+2'
+          chmod +x gradlew
+      - name: Export dependency resolution graph and source
+        run: |
+          set -euo pipefail
+          mkdir -p graph-output
+          git rev-parse HEAD > graph-output/source-commit.txt
+          export PHASE00_DEPENDENCIES_JSON="$PWD/graph-output/graph.json"
+          ./gradlew --no-build-cache -I scripts/security/resolved_dependency_graph.init.gradle phase00ResolvedDependencies --stacktrace 2>&1 | tee graph-output/resolution.log
+      - name: Upload paths and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: phase00-resolved-dependency-paths
+          path: graph-output/
+          if-no-files-found: error

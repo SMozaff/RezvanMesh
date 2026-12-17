@@ -40,3 +40,29 @@ Run [49943179357](https://github.com/SMozaff/RezvanMesh/actions/runs/49943179357
 The follow-up experiment sets unsigned qualification-only BUILD_TIME to git checkout commit time in milliseconds and records source epoch. Normal debug/release wall-clock timestamps unchanged. Re-run independent builds before claiming a fix; if differences persist, diagnose residual DEX or ZIP metadata. Native reproducibility is demonstrated for this exact two-run pair, not the general release pipeline. Android dependency candidate job still running at time of record; scan step failed but no claim about cause until report is available.
 
 Follow-up also uploads audit/checksum artifacts before network-dependent PGP keyserver work and bounds the signature-generation and strict-replay steps. This prevents a slow signature trial from withholding previously collected evidence.
+
+## Dependency audit and strict candidate evidence
+
+[PR #8 qualification run 49943179357](https://github.com/SMozaff/RezvanMesh/actions/runs/49943179357), artifact [17066906957](https://github.com/SMozaff/RezvanMesh/actions/runs/49943179357/artifacts/17066906957), independently downloaded and archive SHA-256 verified: `04b8e681cdfb4c0fbfccf5b6d540893ea17dbd7d8c4ba67b46aeec337853f755`. Locked inventory SHA-256 `7524e3a008912013e17a041c9421be9437bd832854ab39195c2ac4582adb42f9` matches audit report. 324 resolved Maven coordinate/version records, 648 ecosystem queries; 61 package-advisory pairs / 60 unique IDs across 15 coordinates. All affected selected versions are scoped to root buildscript classpath, none in the four scanned application compile/runtime configurations. This is not a reachability determination, and does not prove packaged APK safety. The scan correctly returned FINDINGS.
+
+| Affected coordinate family | Affected modules | Advisory matches |
+|---|---:|---:|
+| Netty 4.1.93.Final | 6 | 41 |
+| Bouncy Castle 1.77 | 2 | 12 |
+| Guava 32.0.1-jre | 1 | 1 |
+| protobuf-java 3.22.3 | 1 | 1 |
+| commons-io 2.13.0 | 1 | 1 |
+| commons-compress 1.21 | 1 | 2 |
+| jose4j 0.9.5 | 1 | 1 |
+| JDOM 2.0.6 | 1 | 1 |
+| Kotlin Gradle plugin 2.2.20 | 1 | 1 |
+
+A separate [issue #10](https://github.com/SMozaff/RezvanMesh/issues/10) tracks remediation. No version override, advisory suppression or severity/reachability claim before reading full records and actual dependency paths.
+
+Checksum candidate SHA-256 `455ac6e8a0a68adecaa731a79a59ea141c3392d8ed5bce8000306d7afaf01563`, 586 components and 1,017 artifact checksum entries. Signature candidate SHA-256 `d88ed36f858a2e60c4e9a02ad5508da47033bcf87d6e8968e5ec606f808199dc`; exact artifact checksum sets match between both candidates. Signature metadata includes 61 trusted-key entries, 33 scoped trusting entries, 11 artifact PGP entries and nine ignored keys (all reason: could not download key from keyserver). Strict trial log `d543ea98c3f2d3d78df6de103123b03fa60c42db0971b655f2dbd4d9b3336b90`: fresh Gradle home, 46 tasks executed, BUILD SUCCESSFUL. Not a publisher trust approval. No ignored keys approved.
+
+PR #9 [run 49944583952](https://github.com/SMozaff/RezvanMesh/actions/runs/49944583952) independently downloaded artifact 17065793259 SHA-256 `da98ddd612d0245c55c5ba5f2f95e7cf2f8f984e0f8bcad32ea397b73b21b707`: same inventory digest, same exact set of 61 package/version/advisory matches (60 unique IDs) and identical checksum candidate hash. Build A passed with source epoch 1797468424, APK SHA-256 reported `71b702042045118eed5a632fb53bc40a6fd9f86c2b6c6aac99a8889de030e62f`; downloaded archive 17065453693 matched GitHub digest; APK and both JNI digests independently recalculated. Build B failed resolving KSP 2.2.20-2.0.2 before compile; comparator skipped, so determinism retest is inconclusive.
+
+## Follow-up triage implementation
+
+New isolated workflow downloads the exact previous artifact, verifies four inner file digests, retrieves each complete OSV advisory and extracts package-specific fixed events, references/severity/raw affected ranges for review. A separate Gradle graph job exports actual resolved parent/requested/selected edges to identify upgrade ownership. Structural checksum vs signature review reports ignored/scoped keys and checks publisher SHA-256 sidecars on Maven Central for the affected versions. Unavailable checksums remain unverified; mismatches fail; a match is repository consistency only, not independent publisher identity assurance. No auto-trust or forced upgrades. Five synthetic tests passed locally and YAML parsed. Real data collection pending.
