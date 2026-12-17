@@ -24,6 +24,7 @@ pub struct MeshEngine {
     adv_sequence: u32,
     node_id: NodeId,
     discovery_seen: std::collections::VecDeque<[u8; 64]>,
+    discovery_routes: std::collections::VecDeque<(NodeId, NodeId, u32)>,
 }
 
 impl MeshEngine {
@@ -46,6 +47,7 @@ impl MeshEngine {
             adv_sequence: 0,
             node_id,
             discovery_seen: std::collections::VecDeque::new(),
+            discovery_routes: std::collections::VecDeque::new(),
         }
     }
 
@@ -167,6 +169,17 @@ impl MeshEngine {
         rssi: i32,
         timestamp: u64,
     ) -> (Option<DecryptedMessage>, Vec<Action>) {
+        self.process_incoming_with_budget(raw_packet, rssi, timestamp, None)
+    }
+
+    // Only the verified, non-nested forwarding envelope may supply a budget.
+    fn process_incoming_with_budget(
+        &mut self,
+        raw_packet: &[u8],
+        rssi: i32,
+        timestamp: u64,
+        budget: Option<u8>,
+    ) -> (Option<DecryptedMessage>, Vec<Action>) {
         // ── (A) BLE advertisement beacon (AdvBeaconExt, 24 bytes) ───────────
         // These arrive on the beacon path (RadioControllerImpl feeds raw
         // manufacturer data here for type 0x01). Distinguish by length: a
@@ -241,7 +254,7 @@ impl MeshEngine {
         // after the payload.
         let needs_sig = matches!(
             header.packet_type,
-            0x01 | 0x03 | 0x04 | 0x05 | 0x06 | 0x08 | PACKET_TYPE_MESSAGE_ACK
+            0x01 | 0x03 | 0x04 | 0x05 | 0x06 | 0x08 | 0x09 | PACKET_TYPE_MESSAGE_ACK
         );
 
         // The frame must be *exactly* as long as the header claims, for signed
@@ -399,49 +412,43 @@ impl MeshEngine {
             {
                 return (None, Vec::new());
             }
-            return self.receive_discovery(inner, header.ttl.saturating_sub(1), rssi, timestamp);
+            return self.receive_discovery(
+                inner,
+                header.ttl.saturating_sub(1),
+                rssi,
+                Some((header.originator, header.sequence)),
+            );
+        }
+        if header.packet_type == 0x09 {
+            let Some(inner) = raw_packet.get(MeshPacketHeader::SIZE..payload_end) else {
+                return (None, Vec::new());
+            };
+            let Some(original) = MeshPacketHeader::deserialize(inner) else {
+                return (None, Vec::new());
+            };
+            // Never recurse into another envelope. The original signature
+            // and destination are checked again by the normal receive path.
+            if budget.is_some()
+                || !matches!(original.packet_type, 0x03 | 0x06 | PACKET_TYPE_MESSAGE_ACK)
+                || header.destination != original.destination
+                || header.ttl == 0
+                || header.ttl >= original.ttl
+            {
+                return (None, Vec::new());
+            }
+            return self.process_incoming_with_budget(inner, rssi, timestamp, Some(header.ttl));
         }
         if header.packet_type == 0x05 {
             return self.receive_discovery(
                 raw_packet,
                 header.ttl.saturating_sub(1).min(7),
                 rssi,
-                timestamp,
+                None,
             );
         }
 
-        // ── Relay ─────────────────────────────────────────────────────────
-        // Added alongside the version-0x03 `destination` field. Two cases:
-        //
-        // (1) Unicast (0x02) not addressed to us: we are a pure intermediate
-        //     hop. Don't attempt to decrypt (wrong Olm session, would just
-        //     fail) -- forward it on toward the destination's next hop and
-        //     stop, we have nothing else to do with it.
-        //
-        // (2) Broadcast-scoped types (0x03 emergency, 0x06 channel message):
-        //     "for us" and "for everyone else too" are not mutually
-        //     exclusive -- process it locally via the normal dispatch below
-        //     AND re-flood it to other neighbours, so it keeps propagating
-        //     outward through the mesh. 0x01 (OGM), 0x04 (handshake), and
-        //     0x05 (KeyAnnouncement) are deliberately excluded: OGMs already
-        //     have their own periodic re-send cadence per node rather than
-        //     being flood-relayed hop-by-hop, and handshake/KeyAnnouncement
-        //     are neighbour-scoped by design.
-        //
-        // Loop prevention: `seen_and_record` rejects a packet this node has
-        // already relayed once before, keyed by (originator, sequence) --
-        // this is what actually prevents relay loops/duplicate re-floods,
-        // for ALL relay-candidate types. `ttl` is additionally a REAL,
-        // decrementing hop budget for 0x02 (direct message) specifically,
-        // since that type has no outer signature covering the header (Olm
-        // AEAD authenticates only the payload) and so `build_relay_action`
-        // can safely mutate ttl/hop_count in place. For 0x03/0x06 (which DO
-        // carry an outer Ed25519 signature over the whole header+payload),
-        // `ttl` is NOT decremented on relay -- mutating it would invalidate
-        // that signature for the next hop -- so for those two types `ttl`
-        // only reflects what the originator set, and `seen_and_record` is
-        // the sole loop-prevention mechanism. See `build_relay_action`'s
-        // docs for the full reasoning.
+        // Relay direct packets with a decreasing hop budget. Signed packets
+        // are preserved inside a separately signed forwarding envelope.
         let is_relay_candidate = matches!(
             header.packet_type,
             0x02 | 0x03 | 0x06 | PACKET_TYPE_MESSAGE_ACK
@@ -460,7 +467,7 @@ impl MeshEngine {
             let is_broadcast = header.destination == rezvan_common::BROADCAST_DESTINATION;
 
             if header.ttl > 0 && (!addressed_to_us || is_broadcast) {
-                if let Some(action) = self.build_relay_action(&header, raw_packet) {
+                if let Some(action) = self.build_relay_action(&header, raw_packet, budget) {
                     let mut actions = vec![action];
                     // Unicast not addressed to us: nothing local to do, stop here.
                     if !addressed_to_us && !is_broadcast {
@@ -475,10 +482,10 @@ impl MeshEngine {
                 }
                 // No route/neighbour to relay toward: if it's not for us
                 // either, there's nothing more we can do with it.
-                if !addressed_to_us {
+                if !addressed_to_us && !is_broadcast {
                     return (None, Vec::new());
                 }
-            } else if !addressed_to_us {
+            } else if !addressed_to_us && !is_broadcast {
                 // TTL exhausted and not for us: drop.
                 return (None, Vec::new());
             }
@@ -493,7 +500,7 @@ impl MeshEngine {
         packet: &[u8],
         remaining: u8,
         rssi: i32,
-        timestamp: u64,
+        relay: Option<(NodeId, u32)>,
     ) -> (Option<DecryptedMessage>, Vec<Action>) {
         let Some(header) = MeshPacketHeader::deserialize(packet) else {
             return (None, Vec::new());
@@ -517,13 +524,40 @@ impl MeshEngine {
         }
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&packet[end..]);
-        if !self.crypto.verify(&public, &packet[..end], &signature)
-            || self.discovery_seen.contains(&signature)
+        if !self.crypto.verify(&public, &packet[..end], &signature) {
+            return (None, Vec::new());
+        }
+        if self.discovery_seen.contains(&signature)
+            || !self.sessions.register_peer_keys(&header.originator, bundle)
         {
             return (None, Vec::new());
         }
-        if !self.sessions.register_peer_keys(&header.originator, bundle) {
-            return (None, Vec::new());
+        // A signed relay announcement is a routing hint. Only use a relay
+        // already reachable as a direct neighbor. It does not prove physical
+        // proximity, and a malicious member can still misroute traffic.
+        if let Some((via, sequence)) = relay {
+            if via != header.originator {
+                let previous = self.discovery_routes.iter().position(|(dest, hop, _)| {
+                    *dest == header.originator && *hop == via
+                });
+                if let Some(index) = previous {
+                    let last = self.discovery_routes[index].2;
+                    let delta = sequence.wrapping_sub(last);
+                    if delta == 0 || delta >= (1 << 31) {
+                        return (None, Vec::new());
+                    }
+                }
+                if !self.routing.learn_discovery_route(header.originator, via, rssi) {
+                    return (None, Vec::new());
+                }
+                if let Some(index) = previous {
+                    self.discovery_routes.remove(index);
+                }
+                if self.discovery_routes.len() >= 1024 {
+                    self.discovery_routes.pop_front();
+                }
+                self.discovery_routes.push_back((header.originator, via, sequence));
+            }
         }
         if self.discovery_seen.len() >= 1024 {
             self.discovery_seen.pop_front();
@@ -534,7 +568,7 @@ impl MeshEngine {
             return (None, Vec::new());
         }
         let data = self.build_signed_packet(0x08, remaining, &[0u8; 8], packet);
-        let _ = (rssi, timestamp);
+        let _ = rssi;
         (
             None,
             vec![Action::SendBlePacket {
@@ -544,62 +578,42 @@ impl MeshEngine {
         )
     }
 
-    /// Build the `Action::SendBlePacket` that relays `raw_packet` one hop
-    /// further toward `header.destination`. Returns `None` if we have no
-    /// known route to relay through -- the caller treats that as "can't
-    /// relay, drop."
-    ///
-    /// TTL/hop_count handling differs by whether this packet type carries an
-    /// outer Ed25519 signature (see `needs_sig` above, and each type's wire
-    /// format docs in rezvan_common):
-    ///
-    ///   * 0x02 (direct message) has NO outer signature -- it's authenticated
-    ///     by its Olm AEAD payload only, which does not cover the header at
-    ///     all. So `ttl`/`hop_count` are safe to mutate in place: this gives
-    ///     0x02 relay a real, enforced hop budget.
-    ///
-    ///   * 0x03/0x06 (and, if ever wired for relay, 0x01/0x04/0x05) DO carry
-    ///     an outer signature whose `signed_bytes` is the entire header
-    ///     (including ttl/hop_count) plus payload. Mutating either field
-    ///     would invalidate that signature for the next hop's verification,
-    ///     and a relay has no way to re-sign as the original originator
-    ///     (routing-table bookkeeping and cryptographic identity are
-    ///     deliberately kept separate -- see RoutingTable's module docs).
-    ///     These types are therefore forwarded byte-for-byte unchanged, and
-    ///     rely entirely on `seen_and_record`'s per-(originator, sequence)
-    ///     tracking for loop prevention rather than a decrementing hop
-    ///     count. Acceptable for a small mesh; a broadcast type that needs a
-    ///     trustworthy, relay-mutable hop count would need a redesign (e.g.
-    ///     a separate unsigned relay-envelope wrapper) to get one.
-    fn build_relay_action(&self, header: &MeshPacketHeader, raw_packet: &[u8]) -> Option<Action> {
+    /// Forward unsigned direct messages by updating their hop header.
+    /// Signed messages retain the original bytes inside a signed relay envelope.
+    fn build_relay_action(
+        &mut self,
+        header: &MeshPacketHeader,
+        raw_packet: &[u8],
+        budget: Option<u8>,
+    ) -> Option<Action> {
         let next_hop = if header.destination == rezvan_common::BROADCAST_DESTINATION {
             crate::action::BROADCAST_TARGET
         } else {
-            self.routing
-                .get_best_route(&header.destination)
-                .map(|r| r.next_hop)?
+            self.routing.get_best_route(&header.destination)?.next_hop
         };
 
-        let can_mutate_header = header.packet_type == 0x02;
-        let data = if can_mutate_header {
+        let remaining = budget.unwrap_or(header.ttl).saturating_sub(1);
+        if remaining == 0 {
+            return None;
+        }
+        let data = if header.packet_type == 0x02 {
             let mut relayed = MeshPacketHeader {
-                ttl: header.ttl.saturating_sub(1),
+                ttl: remaining,
                 hop_count: header.hop_count.saturating_add(1),
+                next_hop,
                 ..header.clone()
             }
             .serialize();
-            // Append the original payload (everything after the old header,
-            // i.e. the Olm ciphertext for 0x02) unchanged.
             relayed.extend_from_slice(&raw_packet[MeshPacketHeader::SIZE..]);
             relayed
         } else {
-            raw_packet.to_vec()
+            if raw_packet.len() > u16::MAX as usize {
+                return None;
+            }
+            self.build_signed_packet(0x09, remaining, &header.destination, raw_packet)
         };
 
-        Some(Action::SendBlePacket {
-            target: next_hop,
-            data,
-        })
+        Some(Action::SendBlePacket { target: next_hop, data })
     }
 
     /// The per-packet-type handling previously inlined directly in

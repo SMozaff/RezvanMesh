@@ -106,33 +106,56 @@ fn phase00_line_discovery_characterization() {
     line.deliver(1, ack, 60_002_000);
     assert_eq!(line.receipts, vec![(0, MESSAGE_ID, b)]);
 
-    // Discovery now propagates authenticated key announcements across B.
-    // Route installation is a separate Phase 02 requirement.
+    // Discovery must install a route through the actual intermediate node.
     assert!(line.engines[0].sessions.peer_ed25519_identity(&c).is_some());
     assert!(line.engines[2].sessions.peer_ed25519_identity(&a).is_some());
-    assert!(line.engines[0].routing.get_best_route(&c).is_none());
-    assert!(line.engines[2].routing.get_best_route(&a).is_none());
-    let remote = line.engines[0].send_message_v1(&c, [0xB6; 16], 60_003, 0, BODY);
+    assert_eq!(line.engines[0].routing.get_best_route(&c).unwrap().next_hop, b);
+    assert_eq!(line.engines[2].routing.get_best_route(&a).unwrap().next_hop, b);
+
+    let remote_id = [0xB6; 16];
+    let remote = line.engines[0].send_message_v1(&c, remote_id, 60_003, 0, BODY);
+    assert!(!remote.is_empty());
     line.deliver(0, remote, 60_003_000);
-    assert_eq!(line.messages.len(), 1, "no multihop route installed yet");
-    assert_eq!(line.receipts.len(), 1);
+    assert_eq!(line.messages.len(), 2);
+    let (receiver, message) = &line.messages[1];
+    assert_eq!(*receiver, 2);
+    assert_eq!(message.sender_id, a);
+    assert_eq!(message.protocol_message_id, Some(remote_id));
+    assert_eq!(message.content, BODY);
+
+    let ack = line.engines[2].build_received_ack(&a, remote_id, 60_004);
+    assert!(!ack.is_empty());
+    line.deliver(2, ack, 60_004_000);
+    assert_eq!(line.receipts, vec![(0, MESSAGE_ID, b), (0, remote_id, c)]);
 }
 
 #[test]
-fn phase02_discovery_rejects_tampering_and_suppresses_repeats() {
+fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
     let mut line = Line::new();
-    let origin = line.engines[0].node_id();
-    let bundle = line.engines[0].sessions.key_bundle();
-    let packet = line.engines[0].build_signed_packet(0x05, 8, &[0; 8], &bundle);
-    let mut tampered = packet.clone();
+    line.discover();
+
+    let original = line.engines[0].build_signed_packet(0x03, 2, &[0; 8], b"signed");
+    let (message, actions) = line.engines[1].process_incoming(&original, -60, 1);
+    assert!(message.is_some());
+    let Action::SendBlePacket { data: forwarded, .. } = &actions[0] else {
+        panic!("expected signed relay envelope");
+    };
+    let header = rezvan_common::MeshPacketHeader::deserialize(forwarded).unwrap();
+    assert_eq!(header.packet_type, 0x09);
+    assert_eq!(header.ttl, 1);
+
+    let mut tampered = forwarded.clone();
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
-    let (_, rejected) = line.engines[1].process_incoming(&tampered, -60, 1);
-    assert!(!rejected.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
-    assert!(line.engines[1].sessions.peer_ed25519_identity(&origin).is_none());
-    let (_, forwarded) = line.engines[1].process_incoming(&packet, -60, 2);
-    assert!(forwarded.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
-    assert!(line.engines[1].sessions.peer_ed25519_identity(&origin).is_some());
-    let (_, repeated) = line.engines[1].process_incoming(&packet, -60, 3);
-    assert!(!repeated.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+    let (message, _) = line.engines[2].process_incoming(&tampered, -60, 2);
+    assert!(message.is_none());
+
+    let (message, actions) = line.engines[2].process_incoming(forwarded, -60, 3);
+    assert_eq!(message.unwrap().content, b"signed");
+    assert!(!actions.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+
+    let limited = line.engines[0].build_signed_packet(0x03, 1, &[0; 8], b"local");
+    let (message, actions) = line.engines[1].process_incoming(&limited, -60, 4);
+    assert!(message.is_some());
+    assert!(!actions.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
 }

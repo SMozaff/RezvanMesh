@@ -295,6 +295,52 @@ impl RoutingTable {
         self.routes.get(dest)?.first()
     }
 
+    /// Install a bounded routing hint from a verified discovery relay.
+    /// The caller verifies the relay and original announcement signatures and
+    /// rejects replayed announcements before calling this method.
+    pub(crate) fn learn_discovery_route(
+        &mut self,
+        destination: NodeId,
+        via: NodeId,
+        rssi: i32,
+    ) -> bool {
+        if destination == self.node_id || destination == via || via == self.node_id {
+            return false;
+        }
+        let Some(link) = self.routes.get(&via).and_then(|entries| {
+            entries.iter().find(|entry| {
+                entry.next_hop == via
+                    && self.current_tick.saturating_sub(entry.last_seen_tick) <= 120
+            })
+        }).cloned() else {
+            return false;
+        };
+        let quality = rssi_to_lq(rssi).min(link.link_quality);
+        if quality == 0
+            || (!self.routes.contains_key(&destination)
+                && self.routes.len() >= MAX_TRACKED_ORIGINATORS)
+        {
+            return false;
+        }
+        let metric = link.metric.saturating_add(compute_hop_penalty(quality, 1.0));
+        let entries = self.routes.entry(destination).or_default();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.next_hop == via) {
+            entry.metric = metric;
+            entry.link_quality = quality;
+            entry.last_seen_tick = self.current_tick;
+        } else {
+            entries.push(RouteEntry {
+                next_hop: via,
+                metric,
+                link_quality: quality,
+                last_seen_tick: self.current_tick,
+            });
+        }
+        entries.sort_by_key(|entry| entry.metric);
+        entries.truncate(3);
+        true
+    }
+
     /// Return all known routes for a destination (up to 3).
     #[cfg(test)]
     pub fn get_routes(&self, dest: &NodeId) -> &[RouteEntry] {
