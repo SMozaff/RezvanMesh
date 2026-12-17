@@ -23,6 +23,7 @@ pub struct MeshEngine {
     ogm_sequence: u32,
     adv_sequence: u32,
     node_id: NodeId,
+    discovery_seen: std::collections::VecDeque<[u8; 64]>,
 }
 
 impl MeshEngine {
@@ -44,6 +45,7 @@ impl MeshEngine {
             ogm_sequence: 0,
             adv_sequence: 0,
             node_id,
+            discovery_seen: std::collections::VecDeque::new(),
         }
     }
 
@@ -121,7 +123,7 @@ impl MeshEngine {
         // see rezvan_crypto::epoch_key) so peers can verify our beacon MACs and packet sigs).
         if seq.is_multiple_of(ogm_interval * 3) {
             let bundle = self.sessions.key_bundle();
-            let packet = self.build_signed_packet(0x05, 1, &[0u8; 8], &bundle);
+            let packet = self.build_signed_packet(0x05, 8, &[0u8; 8], &bundle);
             actions.push(Action::SendBlePacket {
                 target: crate::action::BROADCAST_TARGET,
                 data: packet,
@@ -239,7 +241,7 @@ impl MeshEngine {
         // after the payload.
         let needs_sig = matches!(
             header.packet_type,
-            0x01 | 0x03 | 0x04 | 0x05 | 0x06 | PACKET_TYPE_MESSAGE_ACK
+            0x01 | 0x03 | 0x04 | 0x05 | 0x06 | 0x08 | PACKET_TYPE_MESSAGE_ACK
         );
 
         // The frame must be *exactly* as long as the header claims, for signed
@@ -379,6 +381,35 @@ impl MeshEngine {
             }
         }
 
+        // Discovery relay envelopes authenticate each forwarding step while
+        // retaining the original signed announcement byte for byte. Only
+        // announcements may be nested. The origin's signed TTL is the ceiling.
+        if header.packet_type == 0x08 {
+            let Some(inner) = raw_packet.get(MeshPacketHeader::SIZE..payload_end) else {
+                return (None, Vec::new());
+            };
+            let Some(original) = MeshPacketHeader::deserialize(inner) else {
+                return (None, Vec::new());
+            };
+            if original.packet_type != 0x05
+                || original.destination != rezvan_common::BROADCAST_DESTINATION
+                || header.destination != rezvan_common::BROADCAST_DESTINATION
+                || header.ttl == 0
+                || header.ttl >= original.ttl
+            {
+                return (None, Vec::new());
+            }
+            return self.receive_discovery(inner, header.ttl.saturating_sub(1), rssi, timestamp);
+        }
+        if header.packet_type == 0x05 {
+            return self.receive_discovery(
+                raw_packet,
+                header.ttl.saturating_sub(1).min(7),
+                rssi,
+                timestamp,
+            );
+        }
+
         // ── Relay ─────────────────────────────────────────────────────────
         // Added alongside the version-0x03 `destination` field. Two cases:
         //
@@ -454,6 +485,63 @@ impl MeshEngine {
         }
 
         self.dispatch_packet(&header, raw_packet, payload_end, timestamp, rssi)
+    }
+
+    /// Verify the original announcement before caching or forwarding it.
+    fn receive_discovery(
+        &mut self,
+        packet: &[u8],
+        remaining: u8,
+        rssi: i32,
+        timestamp: u64,
+    ) -> (Option<DecryptedMessage>, Vec<Action>) {
+        let Some(header) = MeshPacketHeader::deserialize(packet) else {
+            return (None, Vec::new());
+        };
+        let end = MeshPacketHeader::SIZE + header.payload_len as usize;
+        if header.packet_type != 0x05
+            || header.originator == self.node_id
+            || packet.len() != end + MESH_PACKET_SIGNATURE_LEN
+            || header.destination != rezvan_common::BROADCAST_DESTINATION
+        {
+            return (None, Vec::new());
+        }
+        let bundle = &packet[MeshPacketHeader::SIZE..end];
+        let Some(key) = bundle.get(96..128) else {
+            return (None, Vec::new());
+        };
+        let mut public = [0u8; 32];
+        public.copy_from_slice(key);
+        if rezvan_common::compute_node_id(&public) != header.originator {
+            return (None, Vec::new());
+        }
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&packet[end..]);
+        if !self.crypto.verify(&public, &packet[..end], &signature)
+            || self.discovery_seen.contains(&signature)
+        {
+            return (None, Vec::new());
+        }
+        if !self.sessions.register_peer_keys(&header.originator, bundle) {
+            return (None, Vec::new());
+        }
+        if self.discovery_seen.len() >= 1024 {
+            self.discovery_seen.pop_front();
+        }
+        self.discovery_seen.push_back(signature);
+        let remaining = remaining.min(header.ttl.saturating_sub(1)).min(7);
+        if remaining == 0 {
+            return (None, Vec::new());
+        }
+        let data = self.build_signed_packet(0x08, remaining, &[0u8; 8], packet);
+        let _ = (rssi, timestamp);
+        (
+            None,
+            vec![Action::SendBlePacket {
+                target: crate::action::BROADCAST_TARGET,
+                data,
+            }],
+        )
     }
 
     /// Build the `Action::SendBlePacket` that relays `raw_packet` one hop
