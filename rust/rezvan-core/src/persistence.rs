@@ -223,7 +223,10 @@ mod tests {
         save(&path, &[5u8; 32], &export(&engine)).expect("save");
 
         // A wrong identity must not silently initialize fresh state.
-        assert!(matches!(load(&path, &[6u8; 32]), Err(PersistError::InvalidState)));
+        assert!(matches!(
+            load(&path, &[6u8; 32]),
+            Err(PersistError::InvalidState)
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -240,7 +243,10 @@ mod tests {
         blob[last] ^= 0xff;
         fs::write(&path, &blob).expect("write");
 
-        assert!(matches!(load(&path, &seed), Err(PersistError::InvalidState)));
+        assert!(matches!(
+            load(&path, &seed),
+            Err(PersistError::InvalidState)
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -259,17 +265,26 @@ mod tests {
         let mut bad = good.clone();
         bad[0] = b'X';
         fs::write(&path, &bad).expect("write");
-        assert!(matches!(load(&path, &seed), Err(PersistError::InvalidState)));
+        assert!(matches!(
+            load(&path, &seed),
+            Err(PersistError::InvalidState)
+        ));
 
         // Right magic, unknown version.
         let mut bad = good.clone();
         bad[MAGIC.len()] = FORMAT_VERSION.wrapping_add(1);
         fs::write(&path, &bad).expect("write");
-        assert!(matches!(load(&path, &seed), Err(PersistError::InvalidState)));
+        assert!(matches!(
+            load(&path, &seed),
+            Err(PersistError::InvalidState)
+        ));
 
         // Truncated below a header.
         fs::write(&path, b"RZ").expect("write");
-        assert!(matches!(load(&path, &seed), Err(PersistError::InvalidState)));
+        assert!(matches!(
+            load(&path, &seed),
+            Err(PersistError::InvalidState)
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
