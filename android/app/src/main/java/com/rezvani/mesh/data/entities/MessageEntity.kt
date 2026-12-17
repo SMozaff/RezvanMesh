@@ -1,12 +1,14 @@
 package com.rezvani.mesh.data.entities
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(
     tableName = "messages",
-    indices = [Index(value = ["senderId", "protocolMessageId"], unique = true)]
+    indices = [Index(value = ["senderId", "protocolMessageId"], unique = true),
+        Index(value = ["deliveryManaged", "senderId", "status", "nextAttemptAtMs"])]
 )
 data class MessageEntity(
     @PrimaryKey
@@ -24,7 +26,10 @@ data class MessageEntity(
     val recipientNodeId: String? = null,
     /** Local observation time of a valid signed RECEIVED acknowledgement. */
     val remoteReceivedAtMs: Long? = null,
-    val remoteAckSenderId: String? = null
+    val remoteAckSenderId: String? = null,
+    @ColumnInfo(defaultValue = "0") val deliveryManaged: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val deliveryAttempts: Int = 0,
+    @ColumnInfo(defaultValue = "0") val nextAttemptAtMs: Long = 0
 )
 
 /** Persistent lifecycle values. Each value is tied to explicit evidence; no

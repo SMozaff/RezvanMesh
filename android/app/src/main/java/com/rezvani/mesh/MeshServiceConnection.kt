@@ -6,28 +6,23 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.os.IBinder
-import android.app.Application
 import com.rezvani.mesh.data.DbKeyProvider
 import com.rezvani.mesh.data.repositories.MessageRepository
 import com.rezvani.mesh.data.repositories.ProtocolMessageId
 import com.rezvani.mesh.radio.RezvanRadioService
 import com.rezvani.mesh.radio.SendResult
 import com.rezvani.mesh.rust.DecryptedMessage
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.launch
 import java.util.UUID
 
 class MeshServiceConnection(private val context: Context) : ServiceConnection {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Per-install, Keystore-backed key shared with every ViewModel via
     // DbKeyProvider -- see that file for the single source of truth.
     private val dbPassphrase by lazy { DbKeyProvider.getOrCreateKey(context.applicationContext) }
-    private val messageRepo by lazy { MessageRepository(context.applicationContext as Application, dbPassphrase) }
+    private val messageRepo by lazy { MessageRepository(context.applicationContext, dbPassphrase) }
 
     /**
      * Bounded window of recently decrypted messages, for diagnostics and any
@@ -92,13 +87,6 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
         }
     }
 
-    suspend fun sendTextMessage(peerNodeId: ByteArray, text: String): SendResult {
-        val protocolId = ProtocolMessageId.toBytes(ProtocolMessageId.generateHex())
-            ?: return SendResult.Failed("Could not create persistent message identity")
-        return activeService?.sendMessage(peerNodeId, protocolId, System.currentTimeMillis(), text.toByteArray())
-            ?: SendResult.NotReady
-    }
-
     suspend fun sendEmergencyBroadcast(message: String): SendResult =
         activeService?.sendBroadcast(message.toByteArray()) ?: SendResult.NotReady
 
@@ -108,12 +96,6 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
      * acknowledged by the radio service.
      */
     suspend fun addReceivedMessage(msg: DecryptedMessage): ReceiptAcknowledgementRequest? {
-        // Drop-oldest via an ArrayDeque so this stays O(1) instead of copying
-        // the whole list on every inbound message.
-        _receivedMessages.value = buildList(_receivedMessages.value.size + 1) {
-            addAll(_receivedMessages.value.takeLast(MAX_RECEIVED_MESSAGE_WINDOW - 1))
-            add(msg)
-        }
         return try {
             val senderHex = msg.senderId.joinToString("") { "%02x".format(it) }
             val messageType = msg.messageType.toInt() and 0xFF
@@ -121,13 +103,18 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
             val protocolIdBytes = msg.protocolMessageId
             val protocolId = protocolIdBytes?.let(ProtocolMessageId::fromBytes)
             if (messageType == 0 && protocolId != null && protocolIdBytes != null) {
-                messageRepo.storeReceivedDirectMessage(
+                // Gate 1 timestamps and payloads must be stable across retries.
+                if (msg.timestamp <= 0 || msg.senderId.size != 8) return null
+                val body = String(msg.content, Charsets.UTF_8)
+                if (!body.toByteArray(Charsets.UTF_8).contentEquals(msg.content)) return null
+                val stored = messageRepo.storeReceivedDirectMessage(
                     senderId = senderHex,
                     protocolMessageId = protocolId,
                     timestamp = timestamp,
-                    content = String(msg.content, Charsets.UTF_8)
+                    content = body
                 )
-                ReceiptAcknowledgementRequest(msg.senderId.copyOf(), protocolIdBytes.copyOf())
+                if (stored.inserted) remember(msg)
+                if (stored.acknowledge) ReceiptAcknowledgementRequest(msg.senderId.copyOf(), protocolIdBytes.copyOf()) else null
             } else {
                 val conversationId = if (messageType == 6) {
                     val channelId = ((msg.conversationId[0].toInt() and 0xFF) shl 24) or
@@ -146,21 +133,28 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
                     type = messageType,
                     content = String(msg.content, Charsets.UTF_8)
                 )
+                remember(msg)
                 null
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Never acknowledge a message that was not durably stored.
             null
         }
     }
 
+    private fun remember(msg: DecryptedMessage) {
+        _receivedMessages.value = (_receivedMessages.value.takeLast(MAX_RECEIVED_MESSAGE_WINDOW - 1) + msg)
+    }
+
     /** Called only after Rust signature, decryption, and binding checks pass. */
-    fun onMessageAcknowledged(protocolMessageId: ByteArray, ackSender: ByteArray) {
+    suspend fun onMessageAcknowledged(protocolMessageId: ByteArray, ackSender: ByteArray, localNodeId: ByteArray) {
         val protocolId = ProtocolMessageId.fromBytes(protocolMessageId) ?: return
         val senderHex = ackSender.joinToString("") { "%02x".format(it) }
-        scope.launch {
-            messageRepo.markRemoteReceived(protocolId, senderHex)
-        }
+        if (ackSender.size != 8 || localNodeId.size != 8) return
+        val ownerHex = localNodeId.joinToString("") { "%02x".format(it) }
+        messageRepo.markRemoteReceived(protocolId, senderHex, ownerHex)
     }
 
     override fun onServiceConnected(name: ComponentName?, service: IBinder?) {

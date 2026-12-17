@@ -195,24 +195,26 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSaveState(
     };
     let dir: String = dir.into();
 
-    let Some(state) = with_engine(core_ptr, |engine| engine.export_state()) else {
-        return 0;
-    };
-    let state = match state {
-        Ok(state) => state,
-        Err(e) => {
-            log::warn!("could not export mesh engine state: {e}");
-            return 0;
+    // Hold the engine lock through the complete atomic write. Concurrent
+    // periodic saves and send/ACK checkpoints must not publish older snapshots
+    // after a newer ratchet or sequence has been committed.
+    with_engine(core_ptr, |engine| {
+        let state = match engine.export_state() {
+            Ok(state) => state,
+            Err(e) => {
+                log::warn!("could not export mesh engine state: {e}");
+                return 0;
+            }
+        };
+        match persistence::save(&persistence::state_path(&dir), &seed_array, &state) {
+            Ok(()) => 1,
+            Err(e) => {
+                log::warn!("could not save mesh engine state: {e}");
+                0
+            }
         }
-    };
-
-    match persistence::save(&persistence::state_path(&dir), &seed_array, &state) {
-        Ok(()) => 1,
-        Err(e) => {
-            log::warn!("could not save mesh engine state: {e}");
-            0
-        }
-    }
+    })
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -356,6 +358,76 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendMessageV1(
     };
     let actions = match with_engine(core_ptr, |engine| {
         engine.send_message_v1(
+            &recipient,
+            message_id,
+            created_at_ms.max(0) as u64,
+            message_kind as u8,
+            &body,
+        )
+    }) {
+        Some(actions) => actions,
+        None => return std::ptr::null_mut(),
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_to_jbytearray(&mut env, &action::serialize_actions(&actions))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Read-only routing lookup so offline retries need not advance the ratchet.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeReliableNextHop(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    recipient_id: JByteArray,
+) -> jbyteArray {
+    let Ok(recipient) = jbytearray_to_array::<8>(&mut env, &recipient_id) else {
+        return std::ptr::null_mut();
+    };
+    let Some(target) = with_engine(core_ptr, |engine| engine.reliable_next_hop(&recipient)) else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &target).unwrap_or(std::ptr::null_mut())
+}
+
+/// Strict durable send; distinct JNI symbol prevents older bundled libraries
+/// from silently falling back to a legacy packet on automatic retry.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendReliableMessage(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    recipient_id: JByteArray,
+    message_id: JByteArray,
+    created_at_ms: jlong,
+    message_kind: jint,
+    body: JByteArray,
+) -> jbyteArray {
+    let recipient = match jbytearray_to_array::<8>(&mut env, &recipient_id) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", error);
+            return std::ptr::null_mut();
+        }
+    };
+    let message_id = match jbytearray_to_array::<16>(&mut env, &message_id) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", error);
+            return std::ptr::null_mut();
+        }
+    };
+    let body = match jbytearray_to_vec(&mut env, &body) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", error);
+            return std::ptr::null_mut();
+        }
+    };
+    let actions = match with_engine(core_ptr, |engine| {
+        engine.send_reliable_message(
             &recipient,
             message_id,
             created_at_ms.max(0) as u64,

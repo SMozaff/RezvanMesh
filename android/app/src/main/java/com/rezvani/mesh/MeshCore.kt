@@ -57,6 +57,9 @@ object MeshCore {
     @JvmStatic external fun nativeTick(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeSendMessage(corePtr: Long, recipientId: ByteArray, plaintext: ByteArray, messageType: Int): ByteArray?
     @JvmStatic external fun nativeSendMessageV1(corePtr: Long, recipientId: ByteArray, messageId: ByteArray, createdAtMs: Long, messageKind: Int, body: ByteArray): ByteArray?
+    @JvmStatic external fun nativeReliableNextHop(corePtr: Long, recipientId: ByteArray): ByteArray?
+    /** Never downgrades to a legacy envelope; durable outbox only. */
+    @JvmStatic external fun nativeSendReliableMessage(corePtr: Long, recipientId: ByteArray, messageId: ByteArray, createdAtMs: Long, messageKind: Int, body: ByteArray): ByteArray?
     @JvmStatic external fun nativeBuildMessageReceivedAck(corePtr: Long, originalSender: ByteArray, messageId: ByteArray, createdAtMs: Long): ByteArray?
     @JvmStatic external fun nativeSendBroadcast(corePtr: Long, message: ByteArray): ByteArray?
     @JvmStatic external fun nativeGetKeyBundle(corePtr: Long): ByteArray?

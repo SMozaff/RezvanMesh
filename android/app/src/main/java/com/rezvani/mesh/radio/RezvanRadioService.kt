@@ -18,6 +18,10 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.rezvani.mesh.MeshServiceConnection
+import com.rezvani.mesh.data.DbKeyProvider
+import com.rezvani.mesh.data.entities.MessageStatus
+import com.rezvani.mesh.data.repositories.MessageRepository
+import com.rezvani.mesh.data.repositories.ProtocolMessageId
 import com.rezvani.mesh.ui.components.PowerState
 import com.rezvani.mesh.backup.IdentityBackupHelper
 import com.rezvani.mesh.utils.DiagLogger
@@ -93,14 +97,17 @@ class RezvanRadioService : Service() {
     private lateinit var powerManager: PowerManager
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var radioController: RadioControllerImpl? = null
-    private var enginePtr: Long = 0L
-    var ownNodeId: ByteArray? = null
+    @Volatile private var radioController: RadioControllerImpl? = null
+    @Volatile private var enginePtr: Long = 0L
+    @Volatile var ownNodeId: ByteArray? = null
         private set
-    private var meshConnection: MeshServiceConnection? = null
+    @Volatile private var meshConnection: MeshServiceConnection? = null
 
     private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private var tickJob: Job? = null
+    private var deliveryJob: Job? = null
+    private val backgroundConnection by lazy { MeshServiceConnection(applicationContext) }
+    private val deliveryRepo by lazy { MessageRepository(applicationContext, DbKeyProvider.getOrCreateKey(applicationContext)) }
     private var isDestroyed = AtomicBoolean(false)
 
     override fun onCreate() {
@@ -121,6 +128,7 @@ class RezvanRadioService : Service() {
 
         loadIdentityAndInitEngine()
         startPeriodicTick()
+        startDeliveryWorker()
         DiagLogger.ble("onCreate COMPLETE")
     }
 
@@ -385,27 +393,83 @@ class RezvanRadioService : Service() {
     }
 
     /**
+     * Single service-owned outbox pump. Claim before network work so process
+     * death cannot orphan a row in an in-flight state. Recreate ciphertext on
+     * every attempt, keeping protocol identity and creation time immutable.
+     */
+    private fun startDeliveryWorker() {
+        deliveryJob = serviceScope.launch(Dispatchers.IO) {
+            var ownerSeen: String? = null
+            var lastClamp = 0L
+            while (isActive && !isDestroyed.get()) {
+                try {
+                    val owner = ownNodeId?.joinToString("") { "%02x".format(it) }
+                    if (enginePtr != 0L && owner != null && MessageRepository.isNodeId(owner)) {
+                        val now = System.currentTimeMillis()
+                        if (ownerSeen != owner || now < lastClamp || now - lastClamp >= 60_000L) {
+                            deliveryRepo.clampDirectDue(owner, now + 300_000L)
+                            ownerSeen = owner
+                            lastClamp = now
+                        }
+                        for (row in deliveryRepo.dueDirect(owner, now, 8)) {
+                            ensureActive()
+                            if (isDestroyed.get() || ownNodeId?.joinToString("") { "%02x".format(it) } != owner) break
+                            val attemptAt = System.currentTimeMillis()
+                            val backoff = (30_000L * (1L shl row.deliveryAttempts.coerceIn(0, 4))).coerceAtMost(300_000L)
+                            val attempt = deliveryRepo.claimDirect(row, owner, attemptAt, attemptAt + backoff) ?: continue
+                            val peer = row.recipientNodeId.orEmpty()
+                            val messageId = ProtocolMessageId.toBytes(row.protocolMessageId.orEmpty())
+                            val body = row.content.toByteArray(Charsets.UTF_8)
+                            if (!MessageRepository.isNodeId(peer) || peer == owner || messageId == null ||
+                                body.isEmpty() || body.size > MessageRepository.MAX_DIRECT_TEXT_BYTES || row.timestamp <= 0) {
+                                deliveryRepo.finishDirectAttempt(row.id, owner, attempt, MessageStatus.FAILED)
+                                continue
+                            }
+                            val recipient = ByteArray(8) { peer.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+                            val result = sendMessage(recipient, messageId, row.timestamp, body)
+                            if (result is SendResult.Queued) {
+                                deliveryRepo.finishDirectAttempt(row.id, owner, attempt, MessageStatus.LOCAL_TRANSPORT_ACCEPTED)
+                            }
+                            // Every transient failure stays eligible at the persisted
+                            // next deadline. No path here can write REMOTE_RECEIVED.
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    DiagLogger.err("SERVICE", "Durable delivery worker failed", e)
+                } catch (e: UnsatisfiedLinkError) {
+                    // A stale bundled JNI library must not send a legacy packet
+                    // in place of a reliable message; keep the rows queued.
+                    DiagLogger.err("SERVICE", "Reliable message JNI unavailable", e)
+                }
+                delay(1000L)
+            }
+        }
+    }
+
+    /**
      * Writes the native engine's session state to encrypted storage.
      *
-     * Failures are logged and swallowed: state persistence is a durability
-     * optimization, not a precondition for messaging, and a write failure must
-     * not tear down a working radio session.
+     * Direct sends and receipts require successful persistence before radio
+     * dispatch; periodic and shutdown saves are best effort.
      */
-    private fun saveEngineState() {
+    private fun saveEngineState(): Boolean {
         val ptr = enginePtr
-        if (ptr == 0L) return
+        if (ptr == 0L) return false
         val seed = runCatching { IdentityBackupHelper.loadSeed(this) }.getOrNull()
         if (seed == null) {
             DiagLogger.err("SERVICE", "Cannot persist engine state: identity seed unavailable")
-            return
+            return false
         }
         val ok = runCatching {
             com.rezvani.mesh.MeshCore.nativeSaveState(ptr, filesDir.absolutePath, seed)
         }.getOrElse { e ->
             DiagLogger.err("SERVICE", "Engine state save failed: ${e.message}", e)
-            return
+            return false
         }
         DiagLogger.ble("Engine state saved=$ok")
+        return ok
     }
 
     fun onPacketReceived(data: ByteArray, rssi: Int) {
@@ -419,16 +483,15 @@ class RezvanRadioService : Service() {
                     result,
                     radioController,
                     onMessage = { msg ->
-                        val receipt = meshConnection?.addReceivedMessage(msg)
+                        val receipt = (meshConnection ?: backgroundConnection).addReceivedMessage(msg)
                         if (receipt != null) {
                             sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
                         }
                     },
                     onAck = { protocolMessageId, ackSender ->
-                        meshConnection?.onMessageAcknowledged(
-                            protocolMessageId = protocolMessageId,
-                            ackSender = ackSender
-                        )
+                        ownNodeId?.copyOf()?.let { owner ->
+                            (meshConnection ?: backgroundConnection).onMessageAcknowledged(protocolMessageId, ackSender, owner)
+                        }
                     }
                 )
             } catch (e: Exception) {
@@ -446,7 +509,7 @@ class RezvanRadioService : Service() {
      * A successful result is intentionally limited to local queue acceptance;
      * the current protocol does not prove remote delivery here.
      */
-    suspend fun sendMessage(
+    private suspend fun sendMessage(
         recipient: ByteArray,
         protocolMessageId: ByteArray,
         createdAtMs: Long,
@@ -455,12 +518,22 @@ class RezvanRadioService : Service() {
         if (enginePtr == 0L || radioController == null) return SendResult.NotReady
         if (protocolMessageId.size != 16) return SendResult.Failed("Invalid persistent message identity")
         return try {
+            val radio = radioController ?: return SendResult.NotReady
+            val target = withContext(Dispatchers.IO) {
+                com.rezvani.mesh.MeshCore.nativeReliableNextHop(enginePtr, recipient)
+            } ?: return SendResult.NoReachablePeer
+            val targetHex = target.joinToString("") { "%02x".format(it) }
+            if (!radio.ensureBleSender(targetHex)) return SendResult.NoReachablePeer
             val result = withContext(Dispatchers.IO) {
-                com.rezvani.mesh.MeshCore.nativeSendMessageV1(
+                com.rezvani.mesh.MeshCore.nativeSendReliableMessage(
                     enginePtr, recipient, protocolMessageId, createdAtMs, 0, plaintext
                 )
-            } ?: return SendResult.Failed("Mesh engine did not create a message packet")
-            ActionDispatcher.dispatch(result, radioController!!)
+            } ?: return SendResult.Failed("Peer does not yet support reliable delivery or has no session")
+            if (!withContext(Dispatchers.IO) { saveEngineState() }) return SendResult.Failed("Cannot persist send state")
+            if (isDestroyed.get()) return SendResult.NotReady
+            ActionDispatcher.dispatch(result, radio)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             DiagLogger.err("SERVICE", "Gate 1 send error: ${e.message}", e)
             SendResult.Failed(e.message ?: "Could not submit message to the mesh")
@@ -480,12 +553,16 @@ class RezvanRadioService : Service() {
                         enginePtr, originalSender, messageId, System.currentTimeMillis()
                     )
                 } ?: return
-                val dispatch = ActionDispatcher.dispatch(result, radioController!!)
+                if (!withContext(Dispatchers.IO) { saveEngineState() } || isDestroyed.get()) return
+                val radio = radioController ?: return
+                val dispatch = ActionDispatcher.dispatch(result, radio)
                 if (dispatch is SendResult.Queued) {
                     DiagLogger.ble("Receipt acknowledgement queued (attempt ${attempt + 1})")
                     return
                 }
                 DiagLogger.ble("Receipt acknowledgement attempt ${attempt + 1} not queued: ${dispatch.failureMessage()}")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 DiagLogger.err("SERVICE", "Receipt acknowledgement attempt ${attempt + 1} error: ${e.message}", e)
             }
@@ -572,6 +649,8 @@ class RezvanRadioService : Service() {
         //    tickJob alive keeps dispatching actions against a destroyed radio.
         tickJob?.cancel()
         tickJob = null
+        deliveryJob?.cancel()
+        deliveryJob = null
         serviceScope.cancel()
 
         runCatching { unregisterReceiver(batteryReceiver) }

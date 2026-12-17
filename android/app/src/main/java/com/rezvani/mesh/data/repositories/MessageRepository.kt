@@ -5,10 +5,12 @@ import androidx.room.withTransaction
 import com.rezvani.mesh.data.AppDatabase
 import com.rezvani.mesh.data.dao.MessageDao
 import com.rezvani.mesh.data.entities.MessageEntity
+import com.rezvani.mesh.data.entities.DirectReceiptEntity
 import com.rezvani.mesh.data.entities.MessageStatus
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
+import java.security.MessageDigest
 
 /**
  * Repository for persisted messages. Gate 1 keeps the local primary key and
@@ -19,6 +21,12 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
 
     private val database = AppDatabase.getInstance(context, passphrase)
     private val messageDao: MessageDao = database.messageDao()
+
+    companion object {
+        const val MAX_DIRECT_TEXT_BYTES = 16 * 1024
+        const val MAX_PENDING_DIRECT = 1024
+        fun isNodeId(value: String): Boolean = value.matches(Regex("^[0-9a-f]{16}$")) && value != "0000000000000000"
+    }
 
     fun getConversationIds(): Flow<List<String>> = messageDao.getConversationIds()
 
@@ -62,30 +70,65 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
     suspend fun insertDirectTextMessage(
         conversationId: String,
         recipientNodeId: String,
-        text: String
-    ): MessageEntity {
-        val localId = UUID.randomUUID().toString()
-        val protocolMessageId = ProtocolMessageId.generateHex()
+        text: String,
+        localNodeId: String
+    ): MessageEntity = database.withTransaction {
+        require(isNodeId(localNodeId) && isNodeId(recipientNodeId) && localNodeId != recipientNodeId) {
+            "A valid local identity and remote contact are required"
+        }
+        require(text.isNotBlank() && text.toByteArray(Charsets.UTF_8).size <= MAX_DIRECT_TEXT_BYTES) {
+            "Direct message must contain 1–$MAX_DIRECT_TEXT_BYTES UTF-8 bytes"
+        }
+        check(messageDao.pendingCount(localNodeId) < MAX_PENDING_DIRECT) {
+            "Outbound message queue is full"
+        }
         val message = MessageEntity(
-            id = localId,
+            id = UUID.randomUUID().toString(),
             conversationId = conversationId,
-            senderId = "",
+            senderId = localNodeId,
             timestamp = System.currentTimeMillis(),
             type = 0,
             content = text,
             isOutgoing = true,
             status = MessageStatus.QUEUED,
-            protocolMessageId = protocolMessageId,
-            recipientNodeId = recipientNodeId
+            protocolMessageId = ProtocolMessageId.generateHex(),
+            recipientNodeId = recipientNodeId,
+            deliveryManaged = true
         )
         messageDao.insert(message)
-        return message
+        message
     }
 
-    /**
-     * Atomically stores an inbound Gate 1 direct message. A duplicate from the
-     * same sender and protocol ID is not displayed twice but remains eligible
-     * for an acknowledgement retry after the caller sees [inserted] = false.
+    /** Single service worker claims a bounded batch before making any native call. */
+    suspend fun dueDirect(owner: String, now: Long, limit: Int): List<MessageEntity> =
+        messageDao.dueDirect(owner, now, limit)
+
+    suspend fun claimDirect(message: MessageEntity, owner: String, now: Long, dueAt: Long): Int? {
+        val next = (message.deliveryAttempts + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        return if (messageDao.claimDirect(message.id, owner, message.deliveryAttempts, next, now, dueAt) == 1) next else null
+    }
+
+    suspend fun finishDirectAttempt(id: String, owner: String, attempt: Int, status: Int) {
+        messageDao.finishDirectAttempt(id, owner, attempt, status)
+    }
+
+    suspend fun clampDirectDue(owner: String, maximumDue: Long) =
+        messageDao.clampDirectDue(owner, maximumDue)
+
+    suspend fun retryDirect(id: String, owner: String): Boolean = database.withTransaction {
+        if (!isNodeId(owner) || messageDao.pendingCount(owner) >= MAX_PENDING_DIRECT) return@withTransaction false
+        val row = messageDao.findById(id) ?: return@withTransaction false
+        if (!isNodeId(row.recipientNodeId.orEmpty()) || row.recipientNodeId == owner ||
+            ProtocolMessageId.toBytes(row.protocolMessageId.orEmpty()) == null ||
+            row.content.isBlank() || row.content.toByteArray(Charsets.UTF_8).size > MAX_DIRECT_TEXT_BYTES) {
+            return@withTransaction false
+        }
+        messageDao.retryDirect(id, owner) == 1
+    }
+
+    /** A receipt is committed in the same transaction as the first visible row.
+     * Its encrypted tombstone survives chat/history deletion, preventing replay
+     * from recreating a deleted message. A conflicting identity is never ACKed.
      */
     suspend fun storeReceivedDirectMessage(
         senderId: String,
@@ -93,24 +136,37 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         timestamp: Long,
         content: String
     ): InboundDirectMessageResult = database.withTransaction {
+        require(isNodeId(senderId) && ProtocolMessageId.toBytes(protocolMessageId) != null)
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(content.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        val receipt = messageDao.findReceipt(senderId, protocolMessageId)
+        if (receipt != null) {
+            val existing = if (receipt.bodyHash == null) messageDao.findById(receipt.localMessageId) else null
+            val matches = receipt.createdAtMs == timestamp &&
+                (receipt.bodyHash == digest || (receipt.bodyHash == null && existing?.content == content))
+            if (matches && receipt.bodyHash == null) messageDao.updateReceipt(receipt.copy(bodyHash = digest))
+            return@withTransaction InboundDirectMessageResult(false, receipt.localMessageId, matches)
+        }
         val existing = messageDao.findBySenderAndProtocolMessageId(senderId, protocolMessageId)
         if (existing != null) {
-            InboundDirectMessageResult(inserted = false, localMessageId = existing.id)
-        } else {
-            val message = MessageEntity(
-                id = UUID.randomUUID().toString(),
-                conversationId = senderId,
-                senderId = senderId,
-                timestamp = timestamp,
-                type = 0,
-                content = content,
-                isOutgoing = false,
-                status = MessageStatus.REMOTE_RECEIVED,
-                protocolMessageId = protocolMessageId
-            )
-            messageDao.insert(message)
-            InboundDirectMessageResult(inserted = true, localMessageId = message.id)
+            val matches = !existing.isOutgoing && existing.timestamp == timestamp && existing.content == content
+            if (matches) messageDao.insertReceipt(DirectReceiptEntity(senderId, protocolMessageId, existing.id, timestamp, digest))
+            return@withTransaction InboundDirectMessageResult(false, existing.id, matches)
         }
+        val message = MessageEntity(
+            id = UUID.randomUUID().toString(),
+            conversationId = senderId,
+            senderId = senderId,
+            timestamp = timestamp,
+            type = 0,
+            content = content,
+            isOutgoing = false,
+            status = MessageStatus.REMOTE_RECEIVED,
+            protocolMessageId = protocolMessageId
+        )
+        messageDao.insert(message)
+        messageDao.insertReceipt(DirectReceiptEntity(senderId, protocolMessageId, message.id, timestamp, digest))
+        InboundDirectMessageResult(true, message.id, true)
     }
 
     suspend fun insertVoiceMessage(
@@ -188,10 +244,12 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
     suspend fun markRemoteReceived(
         protocolMessageId: String,
         ackSenderId: String,
+        localNodeId: String,
         receivedAtMs: Long = System.currentTimeMillis()
     ): Boolean = messageDao.markRemoteReceived(
         protocolMessageId = protocolMessageId,
         ackSenderId = ackSenderId,
+        localNodeId = localNodeId,
         receivedAtMs = receivedAtMs,
         remoteReceivedStatus = MessageStatus.REMOTE_RECEIVED
     ) > 0
@@ -224,7 +282,8 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
 
 data class InboundDirectMessageResult(
     val inserted: Boolean,
-    val localMessageId: String
+    val localMessageId: String,
+    val acknowledge: Boolean
 )
 
 object ProtocolMessageId {
