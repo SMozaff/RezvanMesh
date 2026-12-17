@@ -141,7 +141,8 @@ pub fn load(path: &Path, seed: &[u8; 32]) -> Result<Option<PersistedEngineState>
         Err(e) => return Err(PersistError::Io(e)),
     };
 
-    if blob.len() < MAGIC.len() + 1 || &blob[..MAGIC.len()] != MAGIC
+    if blob.len() < MAGIC.len() + 1
+        || &blob[..MAGIC.len()] != MAGIC
         || blob[MAGIC.len()] != FORMAT_VERSION
     {
         return Err(PersistError::InvalidState);

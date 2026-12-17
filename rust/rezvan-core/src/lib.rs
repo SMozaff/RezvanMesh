@@ -899,42 +899,68 @@ mod phase00_migration;
 /// Local identity controls. Operations must be checkpointed by the caller.
 #[no_mangle]
 pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativePeerIdentityChanged(
-    mut env: JNIEnv, _class: JClass, core_ptr: jlong, peer: JByteArray,
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    peer: JByteArray,
 ) -> jboolean {
-    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else { return 0; };
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else {
+        return 0;
+    };
     with_engine(core_ptr, |engine| engine.peer_identity_changed(&peer)).unwrap_or(false) as jboolean
 }
 
 #[no_mangle]
 pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeRevokePeer(
-    mut env: JNIEnv, _class: JClass, core_ptr: jlong, peer: JByteArray,
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    peer: JByteArray,
 ) -> jboolean {
-    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else { return 0; };
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else {
+        return 0;
+    };
     with_engine(core_ptr, |engine| engine.revoke_peer(&peer)).is_some() as jboolean
 }
 
 #[no_mangle]
 pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeExpireSessions(
-    _env: JNIEnv, _class: JClass, core_ptr: jlong, now: jlong, max_age: jlong,
+    _env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    now: jlong,
+    max_age: jlong,
 ) {
     if now > 0 && max_age > 0 {
-        with_engine(core_ptr, |engine| engine.expire_sessions(now as u64, max_age as u64));
+        with_engine(core_ptr, |engine| {
+            engine.expire_sessions(now as u64, max_age as u64)
+        });
     }
 }
 
 #[no_mangle]
 pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeApprovePeer(
-    mut env: JNIEnv, _class: JClass, core_ptr: jlong, peer: JByteArray,
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    peer: JByteArray,
 ) -> jboolean {
-    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else { return 0; };
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else {
+        return 0;
+    };
     with_engine(core_ptr, |engine| engine.approve_peer(&peer)).is_some() as jboolean
 }
 
 #[no_mangle]
 pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativePeerFingerprint(
-    mut env: JNIEnv, _class: JClass, core_ptr: jlong, peer: JByteArray,
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    peer: JByteArray,
 ) -> jbyteArray {
-    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else { return std::ptr::null_mut(); };
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else {
+        return std::ptr::null_mut();
+    };
     let Some(Some(key)) = with_engine(core_ptr, |engine| engine.peer_fingerprint(&peer)) else {
         return std::ptr::null_mut();
     };
