@@ -225,4 +225,33 @@ class ActionDispatcherTest {
         }
         assertTrue(radio.bleSends.isEmpty())
     }
+
+    @Test
+    fun phase00IncomingTimestampUnitsCharacterization() = runBlocking {
+        val createdMs = 1_700_000_000_123L
+        val receivedUs = 1_700_000_000_456_000L
+        val id = ByteArray(16) { 0x33 }
+        fun notify(timestamp: Long, protocolId: ByteArray?): ByteArray {
+            val payload = ByteArray(39 + (protocolId?.size ?: 0))
+            java.nio.ByteBuffer.wrap(payload).putLong(24, timestamp)
+            payload[36] = 1 // content length
+            payload[37] = 0x41
+            if (protocolId != null) {
+                payload[38] = 1
+                protocolId.copyInto(payload, 39)
+            }
+            return actionFrame(0x05, payload)
+        }
+
+        val observed = mutableListOf<Long>()
+        val frames = listOf(notify(createdMs, id), notify(receivedUs, null))
+        for (frame in frames) {
+            dispatchIncomingActions(frame, FakeRadioController(), { msg ->
+                observed.add(msg.timestamp)
+            }, { _, _ -> error("NotifyUi must not emit receipt action") })
+        }
+        // BASELINE DEFECT: the incoming decoder forwards both units unchanged.
+        assertEquals(listOf(createdMs, receivedUs), observed)
+        println("P00-T05 BASELINE_JVM_TIMESTAMP v1=${observed[0]} legacy=${observed[1]}")
+    }
 }

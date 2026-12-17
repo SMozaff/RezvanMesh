@@ -78,6 +78,13 @@ android {
             // Qualification only: compare unsigned APKs without a runner-generated debug key.
             if (providers.gradleProperty("phase00UnsignedDebug").orNull == "true") {
                 signingConfig = null
+                // Use the immutable checkout commit's timestamp only for the
+                // unsigned reproducibility trial. Normal debug/release builds
+                // retain the actual wall-clock build timestamp.
+                val sourceEpochSeconds = providers.exec {
+                    commandLine("git", "show", "-s", "--format=%ct", "HEAD")
+                }.standardOutput.asText.get().trim().toLong()
+                buildConfigField("long", "BUILD_TIME", "${Math.multiplyExact(sourceEpochSeconds, 1000L)}L")
             }
             isDebuggable       = true
             applicationIdSuffix  = ".debug"

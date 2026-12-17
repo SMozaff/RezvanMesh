@@ -23,3 +23,11 @@ Recorded 2026-12-17 from explicit owner selections in the RezvanMesh development
 No physical test results are recorded. Host topology and JVM tests must never substitute for RF/physical qualification. Once lab devices become available, gather device models, OS/API levels, supported transports and measurements; run scripted tests only on approved dedicated devices.
 
 Remaining detailed decisions: sample conditions and latency/energy budgets (DEC-00-03), threat/trust/revocation/migration policy and independent review (DEC-00-04), repository protection settings, release signer and exception ownership (DEC-00-05), exact supported device matrix (DEC-00-02).
+
+## Subsequent owner approvals — 2026-12-17
+
+- **DEC-00-02 support target:** Android API 26+ on ARM64 and ARMv7. Individual OEM and model compatibility remains unqualified until real lab tests.
+- **DEC-00-04 identity lifecycle direction:** out-of-band verification (QR/fingerprint), clear unverified-peer indication, key-change warnings, no silent identity replacement. Detailed protocol design, trust/revocation/recovery/migration decisions and independent security review remain required.
+- **DEC-00-03 sample plan:** at least 2,000 direct and 1,000 multihop attempted messages per tested device/topology condition. Count timeouts as failure; report p50/p95/p99 latency, loss, false ACKs, duplicates and per-hop conditions. No pooling to hide failing conditions. Determine latency and energy budgets after initial hardware baseline, before final qualification. Since no devices are available, do not claim approved numeric latency/energy limits or measured results.
+
+Provisional percentage criteria correspond to at least 1,990/2,000 direct and 990/1,000 multihop successes per condition at those minimum sample sizes. This is an empirical acceptance criterion, not a statistical-confidence claim. Define timeout, payload mix, distance, interference, screen/power condition, OS/OEM, and repeat schedule before executing; record them in the evidence run. Hardware deferral is unchanged.
