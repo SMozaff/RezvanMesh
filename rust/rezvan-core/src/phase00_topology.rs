@@ -10,25 +10,33 @@ const MESSAGE_ID: MessageId = [0xA5; 16];
 const BODY: &[u8] = b"phase00 topology";
 
 struct Line {
-    engines: [MeshEngine; 3],
+    engines: Vec<MeshEngine>,
+    edges: Vec<(usize, usize)>,
     messages: Vec<(usize, DecryptedMessage)>,
     receipts: Vec<(usize, MessageId, NodeId)>,
 }
 
 impl Line {
     fn new() -> Self {
+        Self::with_edges(3, vec![(0, 1), (1, 2)])
+    }
+
+    fn with_edges(count: u8, edges: Vec<(usize, usize)>) -> Self {
         Self {
-            engines: [1, 2, 3]
-                .map(|seed| MeshEngine::new(&[seed; 32], Box::new(SodiumCryptoProvider))),
+            engines: (1..=count)
+                .map(|seed| MeshEngine::new(&[seed; 32], Box::new(SodiumCryptoProvider)))
+                .collect(),
+            edges,
             messages: Vec::new(),
             receipts: Vec::new(),
         }
     }
 
-    // Only A<->B and B<->C. A directed packet to a non-neighbor is never
-    // delivered, even when the engine requests it.
-    fn adjacent(from: usize, to: usize) -> bool {
-        from.abs_diff(to) == 1
+    // Deliver directed packets only across actual physical links.
+    fn adjacent(&self, from: usize, to: usize) -> bool {
+        self.edges
+            .iter()
+            .any(|&(a, b)| (a == from && b == to) || (a == to && b == from))
     }
 
     fn deliver(&mut self, from: usize, actions: Vec<Action>, timestamp: u64) {
@@ -50,7 +58,7 @@ impl Line {
                 _ => continue,
             };
             for to in 0..self.engines.len() {
-                if !Self::adjacent(source, to) {
+                if !self.adjacent(source, to) {
                     continue;
                 }
                 if target != [0u8; 8] && target != self.engines[to].node_id() {
@@ -66,13 +74,17 @@ impl Line {
         }
     }
 
-    fn discover(&mut self) {
-        for tick in 1..=TICKS {
+    fn advance(&mut self, start: u64, ticks: u64) {
+        for tick in start..start + ticks {
             for source in 0..self.engines.len() {
                 let actions = self.engines[source].tick();
                 self.deliver(source, actions, tick * 1_000_000);
             }
         }
+    }
+
+    fn discover(&mut self) {
+        self.advance(1, TICKS);
         assert!(self.messages.is_empty());
         assert!(self.receipts.is_empty());
     }
@@ -106,33 +118,134 @@ fn phase00_line_discovery_characterization() {
     line.deliver(1, ack, 60_002_000);
     assert_eq!(line.receipts, vec![(0, MESSAGE_ID, b)]);
 
-    // Discovery now propagates authenticated key announcements across B.
-    // Route installation is a separate Phase 02 requirement.
+    // Discovery must install a route through the actual intermediate node.
     assert!(line.engines[0].sessions.peer_ed25519_identity(&c).is_some());
     assert!(line.engines[2].sessions.peer_ed25519_identity(&a).is_some());
-    assert!(line.engines[0].routing.get_best_route(&c).is_none());
-    assert!(line.engines[2].routing.get_best_route(&a).is_none());
-    let remote = line.engines[0].send_message_v1(&c, [0xB6; 16], 60_003, 0, BODY);
+    assert_eq!(
+        line.engines[0].routing.get_best_route(&c).unwrap().next_hop,
+        b
+    );
+    assert_eq!(
+        line.engines[2].routing.get_best_route(&a).unwrap().next_hop,
+        b
+    );
+
+    let remote_id = [0xB6; 16];
+    let remote = line.engines[0].send_message_v1(&c, remote_id, 60_003, 0, BODY);
+    assert!(!remote.is_empty());
     line.deliver(0, remote, 60_003_000);
-    assert_eq!(line.messages.len(), 1, "no multihop route installed yet");
-    assert_eq!(line.receipts.len(), 1);
+    assert_eq!(line.messages.len(), 2);
+    let (receiver, message) = &line.messages[1];
+    assert_eq!(*receiver, 2);
+    assert_eq!(message.sender_id, a);
+    assert_eq!(message.protocol_message_id, Some(remote_id));
+    assert_eq!(message.content, BODY);
+
+    let ack = line.engines[2].build_received_ack(&a, remote_id, 60_004);
+    assert!(!ack.is_empty());
+    line.deliver(2, ack, 60_004_000);
+    assert_eq!(line.receipts, vec![(0, MESSAGE_ID, b), (0, remote_id, c)]);
 }
 
 #[test]
-fn phase02_discovery_rejects_tampering_and_suppresses_repeats() {
+fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
     let mut line = Line::new();
-    let origin = line.engines[0].node_id();
-    let bundle = line.engines[0].sessions.key_bundle();
-    let packet = line.engines[0].build_signed_packet(0x05, 8, &[0; 8], &bundle);
-    let mut tampered = packet.clone();
+    line.discover();
+
+    let original = line.engines[0].build_signed_packet(0x03, 2, &[0; 8], b"signed");
+    let (message, actions) = line.engines[1].process_incoming(&original, -60, 1);
+    assert!(message.is_some());
+    let Action::SendBlePacket {
+        data: forwarded, ..
+    } = &actions[0]
+    else {
+        panic!("expected signed relay envelope");
+    };
+    let header = rezvan_common::MeshPacketHeader::deserialize(forwarded).unwrap();
+    assert_eq!(header.packet_type, 0x09);
+    assert_eq!(header.ttl, 1);
+
+    let mut tampered = forwarded.clone();
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
-    let (_, rejected) = line.engines[1].process_incoming(&tampered, -60, 1);
-    assert!(!rejected.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
-    assert!(line.engines[1].sessions.peer_ed25519_identity(&origin).is_none());
-    let (_, forwarded) = line.engines[1].process_incoming(&packet, -60, 2);
-    assert!(forwarded.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
-    assert!(line.engines[1].sessions.peer_ed25519_identity(&origin).is_some());
-    let (_, repeated) = line.engines[1].process_incoming(&packet, -60, 3);
-    assert!(!repeated.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+    let (message, _) = line.engines[2].process_incoming(&tampered, -60, 2);
+    assert!(message.is_none());
+
+    let (message, actions) = line.engines[2].process_incoming(forwarded, -60, 3);
+    assert_eq!(message.unwrap().content, b"signed");
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, Action::SendBlePacket { .. })));
+
+    let limited = line.engines[0].build_signed_packet(0x03, 1, &[0; 8], b"local");
+    let (message, actions) = line.engines[1].process_incoming(&limited, -60, 4);
+    assert!(message.is_some());
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, Action::SendBlePacket { .. })));
+}
+
+#[test]
+fn phase02_ring_routes_and_acknowledges_across_multiple_hops() {
+    let mut ring = Line::with_edges(5, vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 0)]);
+    ring.discover();
+    let a = ring.engines[0].node_id();
+    let d = ring.engines[3].node_id();
+    let route = ring.engines[0].routing.get_best_route(&d).unwrap();
+    assert!(
+        route.next_hop == ring.engines[1].node_id() || route.next_hop == ring.engines[4].node_id()
+    );
+    let id = [0xD1; 16];
+    let actions = ring.engines[0].send_message_v1(&d, id, 61_000, 0, BODY);
+    ring.deliver(0, actions, 61_000_000);
+    assert_eq!(ring.messages.len(), 1);
+    assert_eq!(ring.messages[0].0, 3);
+    assert_eq!(ring.messages[0].1.sender_id, a);
+    let ack = ring.engines[3].build_received_ack(&a, id, 61_001);
+    ring.deliver(3, ack, 61_001_000);
+    assert_eq!(ring.receipts, vec![(0, id, d)]);
+
+    // Remove the selected first hop and allow stale routes to expire.
+    let first = ring.engines[0].routing.get_best_route(&d).unwrap().next_hop;
+    let first_index = ring
+        .engines
+        .iter()
+        .position(|engine| engine.node_id() == first)
+        .unwrap();
+    ring.edges
+        .retain(|&(a, b)| !((a == 0 && b == first_index) || (b == 0 && a == first_index)));
+    ring.advance(61, 180);
+    let alternate = ring.engines[0].routing.get_best_route(&d).unwrap().next_hop;
+    assert_ne!(alternate, first);
+    let actions = ring.engines[0].send_message_v1(&d, [0xD2; 16], 241_000, 0, BODY);
+    ring.deliver(0, actions, 241_000_000);
+    assert_eq!(ring.messages.len(), 2);
+    assert_eq!(ring.messages[1].0, 3);
+}
+
+#[test]
+fn phase02_star_partition_ages_and_reconverges() {
+    let edges = vec![(0, 1), (0, 2), (0, 3), (0, 4)];
+    let mut star = Line::with_edges(5, edges.clone());
+    star.discover();
+    let leaf = star.engines[4].node_id();
+    assert!(star.engines[1].routing.get_best_route(&leaf).is_some());
+    star.edges.retain(|&(a, b)| a != 4 && b != 4);
+    star.advance(61, 180);
+    assert!(star.engines[1].routing.get_best_route(&leaf).is_none());
+    star.edges = edges;
+    star.advance(241, 90);
+    let hub = star.engines[0].node_id();
+    assert_eq!(
+        star.engines[1]
+            .routing
+            .get_best_route(&leaf)
+            .unwrap()
+            .next_hop,
+        hub
+    );
+    let actions = star.engines[1].send_message_v1(&leaf, [0xE2; 16], 331_000, 0, BODY);
+    star.deliver(1, actions, 331_000_000);
+    assert_eq!(star.messages.len(), 1);
+    assert_eq!(star.messages[0].0, 4);
 }
