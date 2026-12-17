@@ -210,7 +210,7 @@ jobs:
         run: |
           set -euo pipefail
           git show -s --format=%ct HEAD | tee "$RUNNER_TEMP/rezvan-provenance/source-epoch-seconds.txt"
-          ./gradlew --no-build-cache -Pphase00UnsignedDebug=true :android:app:assembleDebug
+          ./gradlew --no-build-cache -Pphase00UnsignedDebug=true :android:app:assembleDebug --stacktrace 2>&1 | tee "$RUNNER_TEMP/rezvan-provenance/unsigned-assemble.log"
 
       - name: Check APK and preserve independent provenance
         run: |

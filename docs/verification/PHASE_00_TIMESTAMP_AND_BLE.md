@@ -36,3 +36,7 @@ Phase 01 must implement explicit negotiated application packet/queue budgets, at
 ## PR #9 evidence
 
 [CI run 49944583919](https://github.com/SMozaff/RezvanMesh/actions/runs/49944583919), Rust job 153940971761: fmt and Clippy zero diagnostics, 16+61+86 ordinary tests passed, one migration test ignored in ordinary suite. The separate exact test printed `P00-T05 BASELINE_TIMESTAMP_UNITS v1=1700000000123 legacy=1700000000456000 expected_ms=1700000000456`. RZ-011 Rust baseline defect confirmed. The Android job 153941216314 failed during root buildscript resolution of Kotlin reflect/stdlib 1.9.23, annotations 13.0 and other artifacts before JVM tests. No Android characterization result inferred. Failed jobs rerun requested.
+
+## Android rerun evidence
+
+The [PR #9 CI rerun](https://github.com/SMozaff/RezvanMesh/actions/runs/49944583919) passed all four jobs. The [JVM test report archive](https://github.com/SMozaff/RezvanMesh/actions/runs/49944583919/artifacts/17066632630) was independently verified with SHA-256 `7c6c4f7b4ce522a6207e44ddb714745d50260fa745bdf375d130255e8d909463`. It recorded the JVM timestamp mismatch and all three empty-queue boundaries, including rejection at 1537, 30209 and 64769 bytes. The idle queue characterization passed. Concurrent admission and physical BLE qualification remain separate.
