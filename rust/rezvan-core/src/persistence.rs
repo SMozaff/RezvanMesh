@@ -216,15 +216,14 @@ mod tests {
     }
 
     #[test]
-    fn wrong_seed_yields_no_state() {
+    fn wrong_seed_is_rejected() {
         let dir = temp_dir("wrongseed");
         let path = state_path(dir.to_str().unwrap());
         let engine = MeshEngine::new(&[5u8; 32], Box::new(SodiumCryptoProvider));
         save(&path, &[5u8; 32], &export(&engine)).expect("save");
 
-        // Same path, different device identity: must NOT decrypt, and must not
-        // be reported as a parse error either -- just "no state".
-        assert!(load(&path, &[6u8; 32]).expect("load").is_none());
+        // A wrong identity must not silently initialize fresh state.
+        assert!(matches!(load(&path, &[6u8; 32]), Err(PersistError::InvalidState)));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -241,12 +240,12 @@ mod tests {
         blob[last] ^= 0xff;
         fs::write(&path, &blob).expect("write");
 
-        assert!(load(&path, &seed).expect("load").is_none());
+        assert!(matches!(load(&path, &seed), Err(PersistError::InvalidState)));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn foreign_magic_and_version_are_treated_as_absent() {
+    fn foreign_magic_and_version_are_rejected() {
         let dir = temp_dir("magic");
         let path = state_path(dir.to_str().unwrap());
         let seed = [3u8; 32];
@@ -260,17 +259,17 @@ mod tests {
         let mut bad = good.clone();
         bad[0] = b'X';
         fs::write(&path, &bad).expect("write");
-        assert!(load(&path, &seed).expect("load").is_none());
+        assert!(matches!(load(&path, &seed), Err(PersistError::InvalidState)));
 
         // Right magic, unknown version.
         let mut bad = good.clone();
         bad[MAGIC.len()] = FORMAT_VERSION.wrapping_add(1);
         fs::write(&path, &bad).expect("write");
-        assert!(load(&path, &seed).expect("load").is_none());
+        assert!(matches!(load(&path, &seed), Err(PersistError::InvalidState)));
 
         // Truncated below a header.
         fs::write(&path, b"RZ").expect("write");
-        assert!(load(&path, &seed).expect("load").is_none());
+        assert!(matches!(load(&path, &seed), Err(PersistError::InvalidState)));
 
         let _ = fs::remove_dir_all(&dir);
     }
