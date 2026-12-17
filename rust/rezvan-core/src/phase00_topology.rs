@@ -10,25 +10,31 @@ const MESSAGE_ID: MessageId = [0xA5; 16];
 const BODY: &[u8] = b"phase00 topology";
 
 struct Line {
-    engines: [MeshEngine; 3],
+    engines: Vec<MeshEngine>,
+    edges: Vec<(usize, usize)>,
     messages: Vec<(usize, DecryptedMessage)>,
     receipts: Vec<(usize, MessageId, NodeId)>,
 }
 
 impl Line {
     fn new() -> Self {
+        Self::with_edges(3, vec![(0, 1), (1, 2)])
+    }
+
+    fn with_edges(count: u8, edges: Vec<(usize, usize)>) -> Self {
         Self {
-            engines: [1, 2, 3]
-                .map(|seed| MeshEngine::new(&[seed; 32], Box::new(SodiumCryptoProvider))),
+            engines: (1..=count)
+                .map(|seed| MeshEngine::new(&[seed; 32], Box::new(SodiumCryptoProvider)))
+                .collect(),
+            edges,
             messages: Vec::new(),
             receipts: Vec::new(),
         }
     }
 
-    // Only A<->B and B<->C. A directed packet to a non-neighbor is never
-    // delivered, even when the engine requests it.
-    fn adjacent(from: usize, to: usize) -> bool {
-        from.abs_diff(to) == 1
+    // Deliver directed packets only across actual physical links.
+    fn adjacent(&self, from: usize, to: usize) -> bool {
+        self.edges.iter().any(|&(a, b)| (a == from && b == to) || (a == to && b == from))
     }
 
     fn deliver(&mut self, from: usize, actions: Vec<Action>, timestamp: u64) {
@@ -50,7 +56,7 @@ impl Line {
                 _ => continue,
             };
             for to in 0..self.engines.len() {
-                if !Self::adjacent(source, to) {
+                if !self.adjacent(source, to) {
                     continue;
                 }
                 if target != [0u8; 8] && target != self.engines[to].node_id() {
@@ -66,13 +72,17 @@ impl Line {
         }
     }
 
-    fn discover(&mut self) {
-        for tick in 1..=TICKS {
+    fn advance(&mut self, start: u64, ticks: u64) {
+        for tick in start..start + ticks {
             for source in 0..self.engines.len() {
                 let actions = self.engines[source].tick();
                 self.deliver(source, actions, tick * 1_000_000);
             }
         }
+    }
+
+    fn discover(&mut self) {
+        self.advance(1, TICKS);
         assert!(self.messages.is_empty());
         assert!(self.receipts.is_empty());
     }
@@ -171,4 +181,43 @@ fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
     assert!(!actions
         .iter()
         .any(|a| matches!(a, Action::SendBlePacket { .. })));
+}
+
+#[test]
+fn phase02_ring_routes_and_acknowledges_across_multiple_hops() {
+    let mut ring = Line::with_edges(5, vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 0)]);
+    ring.discover();
+    let a = ring.engines[0].node_id();
+    let d = ring.engines[3].node_id();
+    let route = ring.engines[0].routing.get_best_route(&d).unwrap();
+    assert!(route.next_hop == ring.engines[1].node_id() || route.next_hop == ring.engines[4].node_id());
+    let id = [0xD1; 16];
+    let actions = ring.engines[0].send_message_v1(&d, id, 61_000, 0, BODY);
+    ring.deliver(0, actions, 61_000_000);
+    assert_eq!(ring.messages.len(), 1);
+    assert_eq!(ring.messages[0].0, 3);
+    assert_eq!(ring.messages[0].1.sender_id, a);
+    let ack = ring.engines[3].build_received_ack(&a, id, 61_001);
+    ring.deliver(3, ack, 61_001_000);
+    assert_eq!(ring.receipts, vec![(0, id, d)]);
+}
+
+#[test]
+fn phase02_star_partition_ages_and_reconverges() {
+    let edges = vec![(0, 1), (0, 2), (0, 3), (0, 4)];
+    let mut star = Line::with_edges(5, edges.clone());
+    star.discover();
+    let leaf = star.engines[4].node_id();
+    assert!(star.engines[1].routing.get_best_route(&leaf).is_some());
+    star.edges.retain(|&(a, b)| a != 4 && b != 4);
+    star.advance(61, 180);
+    assert!(star.engines[1].routing.get_best_route(&leaf).is_none());
+    star.edges = edges;
+    star.advance(241, 90);
+    let hub = star.engines[0].node_id();
+    assert_eq!(star.engines[1].routing.get_best_route(&leaf).unwrap().next_hop, hub);
+    let actions = star.engines[1].send_message_v1(&leaf, [0xE2; 16], 331_000, 0, BODY);
+    star.deliver(1, actions, 331_000_000);
+    assert_eq!(star.messages.len(), 1);
+    assert_eq!(star.messages[0].0, 4);
 }

@@ -394,30 +394,57 @@ impl MeshEngine {
             }
         }
 
-        // Discovery relay envelopes authenticate each forwarding step while
-        // retaining the original signed announcement byte for byte. Only
-        // announcements may be nested. The origin's signed TTL is the ceiling.
+        // Discovery carries a bounded chain of signed relay envelopes.
+        // Verify every link before learning a route or forwarding the chain.
         if header.packet_type == 0x08 {
-            let Some(inner) = raw_packet.get(MeshPacketHeader::SIZE..payload_end) else {
-                return (None, Vec::new());
-            };
-            let Some(original) = MeshPacketHeader::deserialize(inner) else {
-                return (None, Vec::new());
-            };
-            if original.packet_type != 0x05
-                || original.destination != rezvan_common::BROADCAST_DESTINATION
-                || header.destination != rezvan_common::BROADCAST_DESTINATION
-                || header.ttl == 0
-                || header.ttl >= original.ttl
-            {
+            if header.destination != rezvan_common::BROADCAST_DESTINATION || header.ttl == 0 {
                 return (None, Vec::new());
             }
-            return self.receive_discovery(
-                inner,
-                header.ttl.saturating_sub(1),
-                rssi,
-                Some((header.originator, header.sequence)),
-            );
+            let Some(mut inner) = raw_packet.get(MeshPacketHeader::SIZE..payload_end) else {
+                return (None, Vec::new());
+            };
+            let mut parent_ttl = header.ttl;
+            let mut path = vec![self.node_id, header.originator];
+            for _ in 0..8 {
+                let Some(link) = MeshPacketHeader::deserialize(inner) else {
+                    return (None, Vec::new());
+                };
+                if link.version != MESH_PACKET_VERSION
+                    || link.destination != rezvan_common::BROADCAST_DESTINATION
+                    || link.ttl <= parent_ttl
+                    || path.contains(&link.originator)
+                {
+                    return (None, Vec::new());
+                }
+                if link.packet_type == 0x05 {
+                    return self.receive_discovery(
+                        inner,
+                        header.ttl.saturating_sub(1),
+                        rssi,
+                        Some((header.originator, header.sequence, path.len() as u8)),
+                        raw_packet,
+                    );
+                }
+                if link.packet_type != 0x08 || link.ttl == 0 {
+                    return (None, Vec::new());
+                }
+                let end = MeshPacketHeader::SIZE + link.payload_len as usize;
+                if inner.len() != end + MESH_PACKET_SIGNATURE_LEN {
+                    return (None, Vec::new());
+                }
+                let Some(key) = self.sessions.peer_ed25519_identity(&link.originator) else {
+                    return (None, Vec::new());
+                };
+                let mut signature = [0; 64];
+                signature.copy_from_slice(&inner[end..]);
+                if !self.crypto.verify(&key, &inner[..end], &signature) {
+                    return (None, Vec::new());
+                }
+                path.push(link.originator);
+                parent_ttl = link.ttl;
+                inner = &inner[MeshPacketHeader::SIZE..end];
+            }
+            return (None, Vec::new());
         }
         if header.packet_type == 0x09 {
             let Some(inner) = raw_packet.get(MeshPacketHeader::SIZE..payload_end) else {
@@ -444,6 +471,7 @@ impl MeshEngine {
                 header.ttl.saturating_sub(1).min(7),
                 rssi,
                 None,
+                raw_packet,
             );
         }
 
@@ -500,7 +528,8 @@ impl MeshEngine {
         packet: &[u8],
         remaining: u8,
         rssi: i32,
-        relay: Option<(NodeId, u32)>,
+        relay: Option<(NodeId, u32, u8)>,
+        forward_packet: &[u8],
     ) -> (Option<DecryptedMessage>, Vec<Action>) {
         let Some(header) = MeshPacketHeader::deserialize(packet) else {
             return (None, Vec::new());
@@ -535,7 +564,7 @@ impl MeshEngine {
         // A signed relay announcement is a routing hint. Only use a relay
         // already reachable as a direct neighbor. It does not prove physical
         // proximity, and a malicious member can still misroute traffic.
-        if let Some((via, sequence)) = relay {
+        if let Some((via, sequence, hops)) = relay {
             if via != header.originator {
                 let previous = self
                     .discovery_routes
@@ -550,7 +579,7 @@ impl MeshEngine {
                 }
                 if !self
                     .routing
-                    .learn_discovery_route(header.originator, via, rssi)
+                    .learn_discovery_route(header.originator, via, rssi, hops)
                 {
                     return (None, Vec::new());
                 }
@@ -569,11 +598,10 @@ impl MeshEngine {
         }
         self.discovery_seen.push_back(signature);
         let remaining = remaining.min(header.ttl.saturating_sub(1)).min(7);
-        if remaining == 0 {
+        if remaining == 0 || forward_packet.len() > u16::MAX as usize {
             return (None, Vec::new());
         }
-        let data = self.build_signed_packet(0x08, remaining, &[0u8; 8], packet);
-        let _ = rssi;
+        let data = self.build_signed_packet(0x08, remaining, &[0u8; 8], forward_packet);
         (
             None,
             vec![Action::SendBlePacket {
