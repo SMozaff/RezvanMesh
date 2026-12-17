@@ -452,12 +452,15 @@ impl SessionManager {
     /// x25519_identity(32) ++ ed25519_identity(32) ++ epoch_number(4) ++
     /// epoch_key(32) = 164 bytes. Also converges our own epoch key toward
     /// theirs if theirs is further along (see `converge_epoch_key`).
+    pub(crate) fn can_admit_peer(&self, peer: &NodeId, bundle_len: usize) -> bool {
+        !self.revoked_peers.contains(peer)
+            && !self.changed_peers.contains(peer)
+            && (164..=MAX_KEY_BUNDLE_BYTES).contains(&bundle_len)
+            && (self.peer_keys.contains_key(peer) || self.peer_keys.len() < MAX_PEER_KEYS)
+    }
+
     pub fn register_peer_keys(&mut self, peer: &NodeId, bundle: &[u8]) -> bool {
-        if self.revoked_peers.contains(peer)
-            || self.changed_peers.contains(peer)
-            || !(164..=MAX_KEY_BUNDLE_BYTES).contains(&bundle.len())
-            || (!self.peer_keys.contains_key(peer) && self.peer_keys.len() >= MAX_PEER_KEYS)
-        {
+        if !self.can_admit_peer(peer, bundle.len()) {
             return false;
         }
         let mut olm_id = [0u8; 32];
