@@ -307,12 +307,17 @@ impl RoutingTable {
         if destination == self.node_id || destination == via || via == self.node_id {
             return false;
         }
-        let Some(link) = self.routes.get(&via).and_then(|entries| {
-            entries.iter().find(|entry| {
-                entry.next_hop == via
-                    && self.current_tick.saturating_sub(entry.last_seen_tick) <= 120
+        let Some(link) = self
+            .routes
+            .get(&via)
+            .and_then(|entries| {
+                entries.iter().find(|entry| {
+                    entry.next_hop == via
+                        && self.current_tick.saturating_sub(entry.last_seen_tick) <= 120
+                })
             })
-        }).cloned() else {
+            .cloned()
+        else {
             return false;
         };
         let quality = rssi_to_lq(rssi).min(link.link_quality);
@@ -322,7 +327,9 @@ impl RoutingTable {
         {
             return false;
         }
-        let metric = link.metric.saturating_add(compute_hop_penalty(quality, 1.0));
+        let metric = link
+            .metric
+            .saturating_add(compute_hop_penalty(quality, 1.0));
         let entries = self.routes.entry(destination).or_default();
         if let Some(entry) = entries.iter_mut().find(|entry| entry.next_hop == via) {
             entry.metric = metric;

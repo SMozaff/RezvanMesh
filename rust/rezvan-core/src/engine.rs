@@ -537,9 +537,10 @@ impl MeshEngine {
         // proximity, and a malicious member can still misroute traffic.
         if let Some((via, sequence)) = relay {
             if via != header.originator {
-                let previous = self.discovery_routes.iter().position(|(dest, hop, _)| {
-                    *dest == header.originator && *hop == via
-                });
+                let previous = self
+                    .discovery_routes
+                    .iter()
+                    .position(|(dest, hop, _)| *dest == header.originator && *hop == via);
                 if let Some(index) = previous {
                     let last = self.discovery_routes[index].2;
                     let delta = sequence.wrapping_sub(last);
@@ -547,7 +548,10 @@ impl MeshEngine {
                         return (None, Vec::new());
                     }
                 }
-                if !self.routing.learn_discovery_route(header.originator, via, rssi) {
+                if !self
+                    .routing
+                    .learn_discovery_route(header.originator, via, rssi)
+                {
                     return (None, Vec::new());
                 }
                 if let Some(index) = previous {
@@ -556,7 +560,8 @@ impl MeshEngine {
                 if self.discovery_routes.len() >= 1024 {
                     self.discovery_routes.pop_front();
                 }
-                self.discovery_routes.push_back((header.originator, via, sequence));
+                self.discovery_routes
+                    .push_back((header.originator, via, sequence));
             }
         }
         if self.discovery_seen.len() >= 1024 {
@@ -613,7 +618,10 @@ impl MeshEngine {
             self.build_signed_packet(0x09, remaining, &header.destination, raw_packet)
         };
 
-        Some(Action::SendBlePacket { target: next_hop, data })
+        Some(Action::SendBlePacket {
+            target: next_hop,
+            data,
+        })
     }
 
     /// The per-packet-type handling previously inlined directly in

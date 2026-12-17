@@ -109,8 +109,14 @@ fn phase00_line_discovery_characterization() {
     // Discovery must install a route through the actual intermediate node.
     assert!(line.engines[0].sessions.peer_ed25519_identity(&c).is_some());
     assert!(line.engines[2].sessions.peer_ed25519_identity(&a).is_some());
-    assert_eq!(line.engines[0].routing.get_best_route(&c).unwrap().next_hop, b);
-    assert_eq!(line.engines[2].routing.get_best_route(&a).unwrap().next_hop, b);
+    assert_eq!(
+        line.engines[0].routing.get_best_route(&c).unwrap().next_hop,
+        b
+    );
+    assert_eq!(
+        line.engines[2].routing.get_best_route(&a).unwrap().next_hop,
+        b
+    );
 
     let remote_id = [0xB6; 16];
     let remote = line.engines[0].send_message_v1(&c, remote_id, 60_003, 0, BODY);
@@ -137,7 +143,10 @@ fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
     let original = line.engines[0].build_signed_packet(0x03, 2, &[0; 8], b"signed");
     let (message, actions) = line.engines[1].process_incoming(&original, -60, 1);
     assert!(message.is_some());
-    let Action::SendBlePacket { data: forwarded, .. } = &actions[0] else {
+    let Action::SendBlePacket {
+        data: forwarded, ..
+    } = &actions[0]
+    else {
         panic!("expected signed relay envelope");
     };
     let header = rezvan_common::MeshPacketHeader::deserialize(forwarded).unwrap();
@@ -152,10 +161,14 @@ fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
 
     let (message, actions) = line.engines[2].process_incoming(forwarded, -60, 3);
     assert_eq!(message.unwrap().content, b"signed");
-    assert!(!actions.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, Action::SendBlePacket { .. })));
 
     let limited = line.engines[0].build_signed_packet(0x03, 1, &[0; 8], b"local");
     let (message, actions) = line.engines[1].process_incoming(&limited, -60, 4);
     assert!(message.is_some());
-    assert!(!actions.iter().any(|a| matches!(a, Action::SendBlePacket { .. })));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, Action::SendBlePacket { .. })));
 }
