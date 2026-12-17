@@ -1,0 +1,50 @@
+
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+
+// Export actual selected versions, not the declared version selectors.
+// Scope: debug/release compile/runtime, plus root/app buildscript classpaths.
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    def app = root.project(':android:app')
+    root.tasks.register('phase00ResolvedDependencies') {
+        doLast {
+            def records = [:]
+            def collect = { String scope, cfg ->
+                if (cfg == null || !cfg.canBeResolved) {
+                    throw new GradleException("Missing resolvable configuration: " + scope)
+                }
+                def result = cfg.incoming.resolutionResult
+                def failures = result.allDependencies.findAll { it instanceof UnresolvedDependencyResult }
+                if (!failures.empty) {
+                    throw new GradleException("Unresolved dependencies in " + scope + ": " + failures)
+                }
+                result.allComponents.each { component ->
+                    def id = component.id
+                    if (id instanceof ModuleComponentIdentifier) {
+                        def key = [id.group, id.module, id.version]
+                        if (!records.containsKey(key)) {
+                            records[key] = [group: id.group, artifact: id.module, version: id.version, scopes: []]
+                        }
+                        if (!records[key].scopes.contains(scope)) records[key].scopes.add(scope)
+                    }
+                }
+            }
+            ['debugCompileClasspath', 'debugRuntimeClasspath', 'releaseCompileClasspath', 'releaseRuntimeClasspath'].each { name ->
+                collect(app.path + ':' + name, app.configurations.findByName(name))
+            }
+            [root, app].each { p ->
+                collect(p.path + ':buildscript:classpath', p.buildscript.configurations.findByName('classpath'))
+            }
+            def packages = records.values().collect { it.scopes.sort(); it }.sort { a, b ->
+                [a.group, a.artifact, a.version].join(':') <=> [b.group, b.artifact, b.version].join(':')
+            }
+            if (packages.empty) throw new GradleException('No external Maven modules resolved')
+            def output = new File(System.getenv('PHASE00_DEPENDENCIES_JSON'))
+            output.parentFile.mkdirs()
+            output.text = JsonOutput.prettyPrint(JsonOutput.toJson([schema: 1, packages: packages])) + '\n'
+            println("Resolved Maven modules: " + packages.size())
+        }
+    }
+}
