@@ -26,7 +26,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -54,22 +53,11 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private val cachedRssiMap = ConcurrentHashMap<String, Int>()
     private val nodeIdToMac = ConcurrentHashMap<String, String>()
 
-    /**
-     * Packets addressed to a peer we've discovered (know their MAC) but
-     * don't yet have a live GATT connection+sender for -- connect/MTU-
-     * negotiate/service-discovery takes real time (see connectToPeer's
-     * docs). Keyed by MAC address (matching bleGattMap/bleSenderMap), and
-     * flushed automatically in onServicesDiscovered once the sender for
-     * that peer becomes ready.
-     *
-     * Previously (RezvanRadioService.pendingPackets, now removed) this
-     * concept existed but nothing ever wrote into it -- onServicesDiscovered
-     * called radioService.dequeuePendingPackets(), which always returned
-     * empty, so any message sent during the connect window was silently
-     * dropped. This is the real, write-and-read version.
-     */
-    private val pendingPacketsByMac =
-        ConcurrentHashMap<String, ConcurrentLinkedQueue<ByteArray>>()
+    // Serializes connection setup, pending admission, sender publication and teardown.
+    private val bleLinkLock = Any()
+    private val bleLinkHandler = Handler(Looper.getMainLooper())
+    private var bleDestroyed = false
+    private val pendingPacketsByMac = mutableMapOf<String, BleWriteQueue>()
 
     private val isScanning = AtomicBoolean(false)
     private val scanHandler = Handler(Looper.getMainLooper())
@@ -556,6 +544,12 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                gattReassembler.clearPeer(device.address)
+            }
+        }
+
         override fun onCharacteristicWriteRequest(
             device: BluetoothDevice,
             requestId: Int,
@@ -565,28 +559,44 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             offset: Int,
             value: ByteArray
         ) {
-            if (characteristic.uuid == MESH_CHARACTERISTIC_WRITE_UUID) {
-                DiagLogger.ble("GATT write rx", "addr" to device.address.takeLast(5), "len" to value.size.toString())
-                // A logical mesh packet may arrive in several GATT writes. The
-                // reassembler returns null while it waits for more fragments.
-                val packet = gattReassembler.offer(device.address, value)
-                if (responseNeeded) {
-                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
-                }
-                if (packet != null) {
-                    radioService?.onPacketReceived(packet, cachedRssiMap[device.address] ?: -100)
-                }
+            val result = if (characteristic.uuid == MESH_CHARACTERISTIC_WRITE_UUID &&
+                !preparedWrite && offset == 0) {
+                gattReassembler.accept(device.address, value)
+            } else {
+                BleReassembler.Result(false)
+            }
+            if (responseNeeded) {
+                gattServer?.sendResponse(device, requestId,
+                    if (result.accepted) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE,
+                    0, null)
+            }
+            result.packet?.let {
+                radioService?.onPacketReceived(it, cachedRssiMap[device.address] ?: -100)
             }
         }
     }
 
-    override fun connectToPeer(peerMacAddress: String): Boolean {
-        if (bleGattMap.containsKey(peerMacAddress)) return true
-        val device = bluetoothAdapter?.getRemoteDevice(peerMacAddress) ?: return false
-        DiagLogger.ble("Connecting GATT to $peerMacAddress")
-        val gatt = device.connectGatt(context, false, gattClientCallback)
+    override fun connectToPeer(peerMacAddress: String): Boolean = synchronized(bleLinkLock) {
+        if (bleDestroyed) return@synchronized false
+        if (bleGattMap.containsKey(peerMacAddress)) return@synchronized true
+        if (bleGattMap.size >= MAX_BLE_CLIENT_LINKS) return@synchronized false
+        val gatt = try {
+            val device = bluetoothAdapter?.getRemoteDevice(peerMacAddress) ?: return@synchronized false
+            device.connectGatt(context, false, gattClientCallback)
+        } catch (e: Exception) {
+            Log.w(TAG, "GATT connection could not start", e)
+            return@synchronized false
+        } ?: return@synchronized false
         bleGattMap[peerMacAddress] = gatt
-        return true
+        // Bound pending lifetime even if an OEM never calls back for discovery.
+        bleLinkHandler.postDelayed({
+            synchronized(bleLinkLock) {
+                if (bleGattMap[peerMacAddress] === gatt && !bleSenderMap.containsKey(peerMacAddress)) {
+                    disconnectPeer(peerMacAddress)
+                }
+            }
+        }, BLE_CONNECT_TIMEOUT_MS)
+        true
     }
 
     override fun sendBlePacket(peerMacAddress: String, data: ByteArray): Boolean {
@@ -601,64 +611,38 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     override fun getMacForNodeId(nodeIdHex: String): String? = nodeIdToMac[nodeIdHex]
 
-    override fun sendToNodeId(nodeIdHex: String, data: ByteArray): SendResult {
-        val mac = nodeIdToMac[nodeIdHex]
-        if (mac == null) {
-            DiagLogger.ble("sendToNodeId: peer $nodeIdHex not yet discovered")
-            return SendResult.NoReachablePeer
-        }
-
+    override fun sendToNodeId(nodeIdHex: String, data: ByteArray): SendResult = synchronized(bleLinkLock) {
+        if (bleDestroyed) return@synchronized SendResult.Failed("Radio is closed")
+        val mac = nodeIdToMac[nodeIdHex] ?: return@synchronized SendResult.NoReachablePeer
         val sender = bleSenderMap[mac]
         if (sender != null) {
-            DiagLogger.ble("GATT queue tx (direct)", "peer" to mac.takeLast(5), "len" to data.size.toString())
-            return if (sender.send(data)) SendResult.Queued(peerCount = 1)
+            return@synchronized if (sender.send(data)) SendResult.Queued(peerCount = 1)
             else SendResult.Failed("Local radio queue rejected the packet")
         }
 
-        // A discovered peer can be queued while its GATT connection is being
-        // established. This is a local queue acknowledgement, not delivery.
-        DiagLogger.ble("sendToNodeId: queuing for $nodeIdHex (${mac.takeLast(5)}), no sender yet")
-        enqueuePending(mac, data)
-        return if (connectToPeer(mac)) SendResult.Queued(peerCount = 1)
-        else {
-            pendingPacketsByMac[mac]?.remove(data)
-            SendResult.Failed("Could not open a radio connection to the peer")
+        // Until MTU discovery, admit conservatively against the default MTU.
+        // Never evict a previously accepted packet to make room for a new one.
+        if (!BleFragmenter.canFragment(data.size, 23)) {
+            return@synchronized SendResult.Failed("Packet exceeds the pre-negotiation BLE limit")
         }
-    }
-
-    /**
-     * Queue a packet for a peer whose GATT link is still being negotiated.
-     *
-     * Bounded, and drops the *oldest* packet on overflow.
-     *
-     * The previous version used an unbounded `MutableList` reached through
-     * `getOrPut`, which had two problems beyond the missing bound:
-     * `getOrPut` is not atomic on a `ConcurrentHashMap`, and `MutableList` is
-     * not thread-safe, so two concurrent sends to the same peer could each
-     * create a list (silently discarding one peer's packets) or interleave
-     * appends. A `ConcurrentLinkedQueue` plus `computeIfAbsent` fixes the race.
-     *
-     * The bound fixes memory exhaustion: a peer that is scanned but never
-     * completes service discovery leaves this entry growing indefinitely, and
-     * at up to 64 KiB per mesh packet that is a straightforward OOM on a device
-     * also holding a routing table, an Olm session store, and a decrypted
-     * database. Dropping the oldest is deliberate -- on a mesh the newest
-     * message is the one the user is waiting on, and a backlog of stale
-     * packets delivered in order is worth less than the current one.
-     */
-    private fun enqueuePending(mac: String, data: ByteArray) {
-        val queue = pendingPacketsByMac.computeIfAbsent(mac) { ConcurrentLinkedQueue<ByteArray>() }
-        while (queue.size >= MAX_PENDING_PACKETS_PER_PEER) {
-            if (queue.poll() == null) break
+        if (!connectToPeer(mac)) {
+            return@synchronized SendResult.Failed("Could not open a radio connection to the peer")
         }
-        queue.add(data)
+        val pending = pendingPacketsByMac.getOrPut(mac) { BleWriteQueue() }
+        if (pending.offer(data, 23)) SendResult.Queued(peerCount = 1)
+        else SendResult.Failed("Pending radio queue is full")
     }
 
     override fun disconnectPeer(peerMacAddress: String) {
-        bleGattMap.remove(peerMacAddress)?.close()
-        bleSenderMap.remove(peerMacAddress)?.close()
-        negotiatedMtuByMac.remove(peerMacAddress)
-        pendingPacketsByMac.remove(peerMacAddress)
+        synchronized(bleLinkLock) {
+            bleSenderMap.remove(peerMacAddress)?.close()
+            pendingPacketsByMac.remove(peerMacAddress)?.clear()
+            negotiatedMtuByMac.remove(peerMacAddress)
+            val gatt = bleGattMap.remove(peerMacAddress)
+            try { gatt?.close() } catch (e: Exception) {
+                Log.w(TAG, "GATT close failed", e)
+            }
+        }
     }
 
     override fun sendBroadcastPacket(data: ByteArray): SendResult {
@@ -676,57 +660,75 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private val gattClientCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
             if (gatt == null) return
-            val addr = gatt.device.address
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                negotiatedMtuByMac.putIfAbsent(addr, 23)
-                DiagLogger.ble("GATT connected to $addr, requesting MTU")
-                // Negotiate a large MTU BEFORE discovering services. Olm pre-key
-                // messages (~200B) and KeyAnnouncements (90B) exceed the default
-                // 23-byte ATT MTU, so the single-write transport needs the bump.
-                // Service discovery is deferred to onMtuChanged so the larger MTU
-                // is in effect before we start sending.
-                if (!gatt.requestMtu(517)) {
-                    DiagLogger.ble("requestMtu failed to start; falling back to discoverServices")
-                    gatt.discoverServices()
+            synchronized(bleLinkLock) {
+                val addr = gatt.device.address
+                if (bleGattMap[addr] !== gatt) return
+                if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    disconnectPeer(addr)
+                } else if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    negotiatedMtuByMac[addr] = 23
+                    try {
+                        if (!gatt.requestMtu(517) && !gatt.discoverServices()) disconnectPeer(addr)
+                    } catch (e: Exception) {
+                        disconnectPeer(addr)
+                    }
                 }
-            } else {
-                DiagLogger.ble("GATT disconnected $addr")
-                bleSenderMap.remove(addr)?.close()
-                bleGattMap.remove(addr)?.close()
-                negotiatedMtuByMac.remove(addr)
-                pendingPacketsByMac.remove(addr)
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt?, mtu: Int, status: Int) {
             if (gatt == null) return
-            val resolvedMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
-            negotiatedMtuByMac[gatt.device.address] = resolvedMtu
-            DiagLogger.ble("GATT MTU negotiated: $resolvedMtu (status=$status) for ${gatt.device.address}")
-            // Proceed to discovery regardless of status; fragmentation falls
-            // back to the default ATT MTU when negotiation failed.
-            gatt.discoverServices()
+            synchronized(bleLinkLock) {
+                val addr = gatt.device.address
+                if (bleGattMap[addr] !== gatt || bleSenderMap.containsKey(addr)) return
+                negotiatedMtuByMac[addr] = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
+                try {
+                    if (!gatt.discoverServices()) disconnectPeer(addr)
+                } catch (e: Exception) {
+                    disconnectPeer(addr)
+                }
+            }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt?, status: Int) {
-            if (gatt == null || status != BluetoothGatt.GATT_SUCCESS) return
-            val service = gatt.getService(MESH_SERVICE_UUID) ?: return
-            val writeChar = service.getCharacteristic(MESH_CHARACTERISTIC_WRITE_UUID) ?: return
-            val sender = BlePacketSender(gatt, negotiatedMtuByMac[gatt.device.address] ?: 23)
-            sender.setCharacteristic(writeChar)
-            bleSenderMap[gatt.device.address] = sender
-            DiagLogger.ble("GATT service discovered, sender ready for ${gatt.device.address}")
-            val pending = pendingPacketsByMac.remove(gatt.device.address) ?: emptyList()
-            if (pending.isNotEmpty()) {
-                DiagLogger.ble("Flushing ${pending.size} queued packet(s) for ${gatt.device.address.takeLast(5)}")
+            if (gatt == null) return
+            synchronized(bleLinkLock) {
+                val addr = gatt.device.address
+                if (bleGattMap[addr] !== gatt || bleSenderMap.containsKey(addr)) return
+                val writeChar = if (status == BluetoothGatt.GATT_SUCCESS)
+                    gatt.getService(MESH_SERVICE_UUID)?.getCharacteristic(MESH_CHARACTERISTIC_WRITE_UUID)
+                else null
+                if (writeChar == null || (writeChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) == 0) {
+                    disconnectPeer(addr)
+                    return
+                }
+                val sender = BlePacketSender(gatt, negotiatedMtuByMac[addr] ?: 23) {
+                    // Post cleanup so sender ownership never acquires the controller lock.
+                    bleLinkHandler.post {
+                        synchronized(bleLinkLock) {
+                            if (bleGattMap[addr] === gatt) disconnectPeer(addr)
+                        }
+                    }
+                }
+                // Transfer under the same lock as producers; publish only after
+                // the older pending packets have been admitted in FIFO order.
+                val pending = pendingPacketsByMac.remove(addr)
+                while (true) {
+                    val packet = pending?.poll() ?: break
+                    if (!sender.send(packet)) {
+                        sender.close()
+                        disconnectPeer(addr)
+                        return
+                    }
+                }
+                bleSenderMap[addr] = sender
+                sender.setCharacteristic(writeChar)
             }
-            pending.forEach { sender.send(it) }
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt?, characteristic: BluetoothGattCharacteristic?, status: Int) {
             if (gatt == null) return
-            val sender = bleSenderMap[gatt.device.address] ?: return
-            sender.onWriteComplete(status == BluetoothGatt.GATT_SUCCESS)
+            bleSenderMap[gatt.device.address]?.onWriteComplete(gatt, characteristic, status == BluetoothGatt.GATT_SUCCESS)
         }
     }
 
@@ -1033,8 +1035,14 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         stopHeartbeat()
         stopBleScan()
         stopBleAdvertising()
-        bleGattMap.values.forEach { it.close() }
+        synchronized(bleLinkLock) {
+            bleDestroyed = true
+            bleLinkHandler.removeCallbacksAndMessages(null)
+            bleGattMap.keys.toList().forEach { disconnectPeer(it) }
+            pendingPacketsByMac.clear()
+        }
         gattServer?.close()
+        gattReassembler.clear()
         try { context.unregisterReceiver(btStateReceiver) } catch (_: Throwable) {}
         try { wifiDirectReceiver?.let { context.unregisterReceiver(it) } } catch (_: Throwable) {}
         stopWifiServer()
@@ -1052,14 +1060,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         private val BLE_SERVICE_UUID = ParcelUuid(UUID.fromString("0000a1b2-0000-1000-8000-00805f9b34fb"))
         const val WIFI_PORT = 4237
 
-        /**
-         * Per-peer cap on packets queued while a GATT link is being negotiated.
-         *
-         * Sized for a burst, not a backlog: a few dozen mesh packets is far
-         * more than a working send path accumulates during a connect, and
-         * beyond that the link is not coming up and holding more only risks
-         * memory.
-         */
-        private const val MAX_PENDING_PACKETS_PER_PEER = 64
+        private const val MAX_BLE_CLIENT_LINKS = 32
+        private const val BLE_CONNECT_TIMEOUT_MS = 30_000L
     }
 }

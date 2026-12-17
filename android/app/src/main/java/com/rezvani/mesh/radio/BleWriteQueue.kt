@@ -1,24 +1,39 @@
 package com.rezvani.mesh.radio
 
-import java.util.concurrent.ArrayBlockingQueue
+import java.util.ArrayDeque
 
-/** Existing bounded fragment queue, shared with the baseline characterization. */
-internal const val BLE_MAX_QUEUE_DEPTH = 128
+/** Per connected peer, including the packet currently being transmitted. */
+internal const val BLE_MAX_QUEUE_PACKETS = 64
+internal const val BLE_MAX_QUEUE_BYTES = 256 * 1024
 
 /**
- * Existing enqueue/rollback logic extracted without changing behavior.
- * The current operation is not atomic against a concurrent consumer.
- * Phase 01 must address that separately; this seam tests the idle queue only.
+ * FIFO of complete, owned logical packets. The caller serializes all access
+ * with the same lock used for sender lifecycle/worker ownership.
+ * Keep the head reserved until its final write completes or the link closes.
  */
-internal fun offerBleWrites(queue: ArrayBlockingQueue<ByteArray>, writes: List<ByteArray>): Boolean {
-    var enqueued = 0
-    for (write in writes) {
-        if (queue.offer(write)) {
-            enqueued++
-        } else {
-            for (i in 0 until enqueued) queue.remove(writes[i])
-            return false
-        }
+internal class BleWriteQueue(
+    private val maxPackets: Int = BLE_MAX_QUEUE_PACKETS,
+    private val maxBytes: Int = BLE_MAX_QUEUE_BYTES
+) {
+    private val packets = ArrayDeque<ByteArray>()
+    var bytes: Int = 0
+        private set
+    val size: Int get() = packets.size
+
+    fun offer(packet: ByteArray, mtu: Int): Boolean {
+        if (!BleFragmenter.canFragment(packet.size, mtu) ||
+            size >= maxPackets || packet.size > maxBytes - bytes) return false
+        packets.addLast(packet.copyOf())
+        bytes += packet.size
+        return true
     }
-    return true
+
+    fun peek(): ByteArray? = packets.peekFirst()
+
+    fun poll(): ByteArray? = packets.pollFirst()?.also { bytes -= it.size }
+
+    fun clear() {
+        packets.clear()
+        bytes = 0
+    }
 }
