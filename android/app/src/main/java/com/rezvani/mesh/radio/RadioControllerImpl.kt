@@ -58,6 +58,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private val bleLinkHandler = Handler(Looper.getMainLooper())
     private var bleDestroyed = false
     private val pendingPacketsByMac = mutableMapOf<String, BleWriteQueue>()
+    // Bounded discovery reconnect cooldown; both directions need client write links.
+    private val bleConnectAttempts = LinkedHashMap<String, Long>()
 
     private val isScanning = AtomicBoolean(false)
     private val scanHandler = Handler(Looper.getMainLooper())
@@ -376,7 +378,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
             val nodeIdHex = manufacturerData.copyOfRange(NODE_ID_OFFSET, NODE_ID_OFFSET + NODE_ID_LEN)
                 .joinToString("") { "%02x".format(it) }
-            val wasNew = nodeIdToMac.put(nodeIdHex, result.device.address) == null
+            nodeIdToMac[nodeIdHex] = result.device.address
 
             // GAP 5: push immediately on discovery (don't wait 10s for heartbeat)
             MeshServiceConnection.nodeCount.value = nodeIdToMac.size
@@ -386,28 +388,11 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             radioService?.onPacketReceived(manufacturerData, result.rssi)
 
 
-            // -- Establish a GATT client link so we can actually SEND to this peer.
-            // sendBroadcastPacket() iterates bleSenderMap, which is only populated
-            // once a GATT connection + service discovery completes. Without this
-            // call, bleSenderMap stays empty and every sent message is silently
-            // dropped.
-            //
-            // Dual-connect guard: if both phones connect simultaneously you get
-            // two redundant links and a race. Rule: only the node with the
-            // LOWER node id initiates the connection; the higher-id node waits
-            // to be connected to (it still receives via its GATT server).
-            if (wasNew) {
-                val shouldInitiate = ownNodeId?.let { own ->
-                    val ownHex = own.joinToString("") { "%02x".format(it) }
-                    ownHex < nodeIdHex   // lexicographic compare of 16-hex node ids
-                } ?: true
-                if (shouldInitiate) {
-                    DiagLogger.ble("Initiating GATT (lower id)", "peer" to result.device.address.takeLast(5))
-                    connectToPeer(result.device.address)
-                } else {
-                    DiagLogger.ble("Awaiting GATT (higher id)", "peer" to result.device.address.takeLast(5))
-                }
-            }
+            // GATT writes are directional. Both peers need a client sender
+            // for key announcements, direct traffic and return receipts.
+            // Re-observation after a disconnect can reopen the link.
+            ensureBleSender(nodeIdHex)
+
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -574,6 +559,24 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                 radioService?.onPacketReceived(it, cachedRssiMap[device.address] ?: -100)
             }
         }
+    }
+
+    /** Starts a bounded reconnect if needed; true only once the write sender is ready. */
+    internal fun ensureBleSender(nodeIdHex: String): Boolean = synchronized(bleLinkLock) {
+        val mac = nodeIdToMac[nodeIdHex] ?: return@synchronized false
+        if (bleDestroyed) return@synchronized false
+        if (bleSenderMap.containsKey(mac)) return@synchronized true
+        if (bleGattMap.containsKey(mac)) return@synchronized false
+        val now = android.os.SystemClock.elapsedRealtime()
+        val previous = bleConnectAttempts[mac]
+        if (previous != null && now - previous < 15_000L) return@synchronized false
+        bleConnectAttempts.remove(mac)
+        if (bleConnectAttempts.size >= 128) {
+            bleConnectAttempts.keys.firstOrNull()?.let { bleConnectAttempts.remove(it) }
+        }
+        bleConnectAttempts[mac] = now
+        connectToPeer(mac)
+        false
     }
 
     override fun connectToPeer(peerMacAddress: String): Boolean = synchronized(bleLinkLock) {
@@ -1040,6 +1043,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             bleLinkHandler.removeCallbacksAndMessages(null)
             bleGattMap.keys.toList().forEach { disconnectPeer(it) }
             pendingPacketsByMac.clear()
+            bleConnectAttempts.clear()
         }
         gattServer?.close()
         gattReassembler.clear()

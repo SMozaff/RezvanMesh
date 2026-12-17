@@ -168,10 +168,8 @@ class ActionDispatcherTest {
     }
 
     /**
-     * P00-T01: observe baseline loss, NOT a passing delivery regression.
-     * The identical type-03 bytes reach the radio via the outgoing dispatcher.
-     * On the actual service receive seam, the UI/ACK callbacks still execute,
-     * but no radio call is made. Phase 01 must invert the zero-send assertion.
+     * Phase 01: the former P00-T01 baseline now asserts the relay reaches
+     * the radio on the actual receive seam, alongside UI and ACK callbacks.
      */
     @Test
     fun phase00IncomingRelayLossCharacterization() = runBlocking {
@@ -207,9 +205,10 @@ class ActionDispatcherTest {
             events.add("ACK")
         })
         assertEquals(listOf("UI", "ACK"), events)
-        assertEquals("RZ-001 baseline: incoming relay was dropped; invert after remediation",
-            0, receiving.bleSends.size)
-        println("P00-T01 BASELINE_DEFECT_OBSERVED: outgoing=1 incoming=0 UI=1 ACK=1")
+        assertEquals(1, receiving.bleSends.size)
+        assertEquals("1111111111111111", receiving.bleSends.single().first)
+        assertArrayEquals(packet, receiving.bleSends.single().second)
+        println("RZ-001 incoming relay dispatched: outgoing=1 incoming=1 UI=1 ACK=1")
     }
 
     @Test

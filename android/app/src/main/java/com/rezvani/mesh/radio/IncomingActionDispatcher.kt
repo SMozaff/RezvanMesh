@@ -2,13 +2,7 @@ package com.rezvani.mesh.radio
 
 import com.rezvani.mesh.rust.DecryptedMessage
 
-/**
- * Extracted from RezvanRadioService.onPacketReceived without changing the
- * receive behavior. The radio seam is intentionally unused at baseline:
- * RZ-001 is the missing transport dispatch. Phase 01 must implement it and
- * turn the characterization into a positive regression.
- */
-@Suppress("UNUSED_PARAMETER")
+/** Dispatches both transport actions and authenticated application events. */
 internal suspend fun dispatchIncomingActions(
     result: ByteArray?,
     radio: RadioController?,
@@ -18,6 +12,16 @@ internal suspend fun dispatchIncomingActions(
     if (result != null && result.size >= 1) {
         val actionCount = result[0].toInt() and 0xFF
         var offset = 1
+        // Validate the complete framing before emitting any side effects.
+        repeat(actionCount) {
+            if (offset + 3 > result.size) return
+            val length = ((result[offset + 1].toInt() and 0xFF) shl 8) or (result[offset + 2].toInt() and 0xFF)
+            offset += 3
+            if (length > result.size - offset) return
+            offset += length
+        }
+        if (offset != result.size) return
+        offset = 1
         for (i in 0 until actionCount) {
             if (offset + 3 > result.size) break
             val actionType = result[offset].toInt() and 0xFF
@@ -27,6 +31,11 @@ internal suspend fun dispatchIncomingActions(
             val payload = result.copyOfRange(offset, offset + payloadLen)
             offset += payloadLen
             when (actionType) {
+                in 0x01..0x04 -> if (radio != null) {
+                    // Reuse the outgoing dispatcher rather than duplicating transport logic.
+                    val single = byteArrayOf(1, actionType.toByte(), (payloadLen ushr 8).toByte(), payloadLen.toByte()) + payload
+                    ActionDispatcher.dispatch(single, radio)
+                }
                 0x05 -> {
                     if (payload.size < 38) continue
                     val contentLen = ((payload[33].toInt() and 0xFF) shl 24) or

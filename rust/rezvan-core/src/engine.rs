@@ -356,6 +356,14 @@ impl MeshEngine {
                 }
             };
 
+            // Do not accept a receipt carrying a key registered under an unrelated NodeId,
+            // including stale or imported peer bundles.
+            if header.packet_type == PACKET_TYPE_MESSAGE_ACK
+                && rezvan_common::compute_node_id(&ed25519_key) != header.originator
+            {
+                return (None, Vec::new());
+            }
+
             if !self.crypto.verify(&ed25519_key, signed_bytes, &sig) {
                 return (
                     None,
@@ -836,6 +844,44 @@ impl MeshEngine {
         }]
     }
 
+    /// Resolve the current transport next hop without mutating an Olm ratchet.
+    pub fn reliable_next_hop(&self, recipient: &NodeId) -> NodeId {
+        self.routing
+            .get_best_route(recipient)
+            .map(|route| route.next_hop)
+            .unwrap_or(*recipient)
+    }
+
+    /// Durable outbox retries must never fall back to legacy plaintext:
+    /// legacy receivers have no stable message ID and could display duplicates.
+    pub fn send_reliable_message(
+        &mut self,
+        recipient: &NodeId,
+        message_id: MessageId,
+        created_at_ms: u64,
+        message_kind: u8,
+        body: &[u8],
+    ) -> Vec<Action> {
+        if *recipient == self.node_id
+            || *recipient == [0u8; 8]
+            || message_id == [0u8; 16]
+            || created_at_ms == 0
+            || message_kind != 0
+            || body.is_empty()
+            || body.len() > 16 * 1024
+            || !self.sessions.supports_message_id_ack(recipient)
+        {
+            return Vec::new();
+        }
+        let Some(key) = self.sessions.peer_ed25519_identity(recipient) else {
+            return Vec::new();
+        };
+        if rezvan_common::compute_node_id(&key) != *recipient {
+            return Vec::new();
+        }
+        self.send_message_v1(recipient, message_id, created_at_ms, message_kind, body)
+    }
+
     /// Send a Gate 1 direct text message carrying a stable application ID
     /// inside the existing pairwise encrypted payload.
     pub fn send_message_v1(
@@ -1021,6 +1067,14 @@ impl MeshEngine {
     }
 
     pub fn register_peer_keys(&mut self, peer: &NodeId, bundle: &[u8]) -> bool {
+        let Some(key) = bundle.get(96..128) else {
+            return false;
+        };
+        let mut ed25519 = [0u8; 32];
+        ed25519.copy_from_slice(key);
+        if rezvan_common::compute_node_id(&ed25519) != *peer {
+            return false;
+        }
         self.sessions.register_peer_keys(peer, bundle)
     }
 

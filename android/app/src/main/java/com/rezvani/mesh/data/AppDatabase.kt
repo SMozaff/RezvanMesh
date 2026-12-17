@@ -12,6 +12,7 @@ import com.rezvani.mesh.data.dao.MessageDao
 import com.rezvani.mesh.data.entities.ChannelEntity
 import com.rezvani.mesh.data.entities.ContactEntity
 import com.rezvani.mesh.data.entities.MessageEntity
+import com.rezvani.mesh.data.entities.DirectReceiptEntity
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.io.File
 
@@ -23,9 +24,10 @@ import java.io.File
     entities = [
         MessageEntity::class,
         ContactEntity::class,
-        ChannelEntity::class
+        ChannelEntity::class,
+        DirectReceiptEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -76,7 +78,32 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        private val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN deliveryManaged INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN deliveryAttempts INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN nextAttemptAtMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_deliveryManaged_senderId_status_nextAttemptAtMs ON messages(deliveryManaged, senderId, status, nextAttemptAtMs)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS direct_receipts (senderId TEXT NOT NULL, protocolMessageId TEXT NOT NULL, localMessageId TEXT NOT NULL, createdAtMs INTEGER NOT NULL, bodyHash TEXT, PRIMARY KEY(senderId, protocolMessageId))")
+                db.execSQL("INSERT INTO direct_receipts (senderId, protocolMessageId, localMessageId, createdAtMs, bodyHash) SELECT senderId, protocolMessageId, id, timestamp, NULL FROM messages WHERE isOutgoing = 0 AND type = 0 AND protocolMessageId IS NOT NULL")
+                // Hash one row at a time; historical receipts remain verifiable
+                // after a user deletes the visible chat history.
+                db.query("SELECT senderId, protocolMessageId, content FROM messages WHERE isOutgoing = 0 AND type = 0 AND protocolMessageId IS NOT NULL").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val digest = java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(cursor.getString(2).toByteArray(Charsets.UTF_8))
+                            .joinToString("") { "%02x".format(it) }
+                        db.execSQL("UPDATE direct_receipts SET bodyHash = ? WHERE senderId = ? AND protocolMessageId = ?",
+                            arrayOf(digest, cursor.getString(0), cursor.getString(1)))
+                    }
+                }
+                // Pre-upgrade transport acceptance may have used legacy frames.
+                // Do not automatically replay ambiguous historical rows.
+                db.execSQL("UPDATE messages SET status = 4 WHERE isOutgoing = 1 AND type = 0 AND status = 0 AND protocolMessageId IS NOT NULL")
+            }
+        }
+
+        private val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
         /**
          * Gets the database instance.
          *
@@ -85,7 +112,7 @@ abstract class AppDatabase : RoomDatabase() {
          */
         fun getInstance(context: Context, passphrase: ByteArray): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                val db = openOrRecreate(context, passphrase)
+                val db = INSTANCE ?: openOrRecreate(context, passphrase)
                 INSTANCE = db
                 db
             }
