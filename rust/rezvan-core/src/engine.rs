@@ -610,8 +610,12 @@ impl MeshEngine {
         } else {
             // A previously evicted announcement must still pass the signed
             // sequence window before it can update key material.
-            if !self.sessions.can_admit_peer(&header.originator, bundle.len())
-                || self.routing.seen_and_record(header.originator, header.sequence)
+            if !self
+                .sessions
+                .can_admit_peer(&header.originator, bundle.len())
+                || self
+                    .routing
+                    .seen_and_record(header.originator, header.sequence)
                 || !self.sessions.register_peer_keys(&header.originator, bundle)
             {
                 return (None, Vec::new());
