@@ -36,7 +36,7 @@ class BlePacketSender(
     private val gatt: BluetoothGatt,
     private val negotiatedMtu: Int = DEFAULT_MTU
 ) {
-    private val queue = ArrayBlockingQueue<ByteArray>(MAX_QUEUE_DEPTH)
+    private val queue = ArrayBlockingQueue<ByteArray>(BLE_MAX_QUEUE_DEPTH)
     private val nextMessageId = AtomicInteger(0)
     private val closed = AtomicBoolean(false)
 
@@ -64,12 +64,6 @@ class BlePacketSender(
         private const val ATT_OVERHEAD = 3
         private const val WRITE_TIMEOUT_MS = 3000L
 
-        /**
-         * Bounded so a peer that has stopped draining its GATT buffer cannot
-         * make us buffer without limit. Dropping the newest packet (and saying
-         * so) beats an OOM kill of the radio service.
-         */
-        private const val MAX_QUEUE_DEPTH = 128
     }
 
     fun setCharacteristic(characteristic: BluetoothGattCharacteristic?) {
@@ -124,15 +118,9 @@ class BlePacketSender(
             writes = fragments
         }
 
-        var enqueued = 0
-        for (write in writes) {
-            if (queue.offer(write)) {
-                enqueued++
-            } else {
-                for (i in 0 until enqueued) queue.remove(writes[i])
-                Log.w(TAG, "Queue full (${queue.size}/$MAX_QUEUE_DEPTH), dropping packet")
-                return false
-            }
+        if (!offerBleWrites(queue, writes)) {
+            Log.w(TAG, "Queue full (${queue.size}/$BLE_MAX_QUEUE_DEPTH), dropping packet")
+            return false
         }
 
         drainQueue()

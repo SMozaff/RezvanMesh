@@ -100,7 +100,16 @@ jobs:
           ./gradlew --no-build-cache --write-verification-metadata sha256 :android:app:testDebugUnitTest :android:app:assembleDebug
           cp gradle/verification-metadata.xml "$RUNNER_TEMP/rezvan-provenance/checksum-candidate.xml"
 
+      - name: Upload resolved audit and checksum candidate before keyserver work
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: phase00-android-checksum-and-audit
+          path: ${{ runner.temp }}/rezvan-provenance/
+          if-no-files-found: error
+
       - name: Bootstrap signature metadata and export candidate keys
+        timeout-minutes: 15
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
@@ -112,6 +121,7 @@ jobs:
           done
 
       - name: Trial strict verification of generated candidate (not trust approval)
+        timeout-minutes: 12
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
@@ -196,8 +206,11 @@ jobs:
           bash scripts/build_rust.sh
           python3 scripts/verify_native_provenance.py snapshot "$RUNNER_TEMP/rezvan-provenance/native-input.json"
 
-      - name: Assemble unsigned debug APK for qualification only
-        run: ./gradlew --no-build-cache -Pphase00UnsignedDebug=true :android:app:assembleDebug
+      - name: Assemble unsigned debug APK with commit-derived timestamp
+        run: |
+          set -euo pipefail
+          git show -s --format=%ct HEAD | tee "$RUNNER_TEMP/rezvan-provenance/source-epoch-seconds.txt"
+          ./gradlew --no-build-cache -Pphase00UnsignedDebug=true :android:app:assembleDebug
 
       - name: Check APK and preserve independent provenance
         run: |
