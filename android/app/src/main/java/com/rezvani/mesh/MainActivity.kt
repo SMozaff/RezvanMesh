@@ -36,6 +36,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rezvani.mesh.backup.IdentityBackupHelper
+import com.rezvani.mesh.data.AppDatabase
 import com.rezvani.mesh.radio.RezvanRadioService
 import com.rezvani.mesh.ui.navigation.MainScreenWithBottomNav
 import com.rezvani.mesh.ui.screens.OnboardingScreen
@@ -71,6 +72,33 @@ class MainActivity : ComponentActivity() {
     // unencrypted storage (see IdentityStorageException / security audit
     // finding #6) or proceeding with no identity at all.
     private val identityStorageError = mutableStateOf<String?>(null)
+    private val databaseReady = mutableStateOf(false)
+    private val databaseError = mutableStateOf(false)
+    private val exportBusy = mutableStateOf(false)
+    private val exportStatus = mutableStateOf<String?>(null)
+    private var checkingDatabase = false
+
+    private val recoveryExportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) lifecycleScope.launch {
+            exportBusy.value = true
+            exportStatus.value = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val output = contentResolver.openOutputStream(uri, "w") ?: error("Cannot open destination")
+                    output.use { AppDatabase.exportRecoveryArchive(this@MainActivity, it) }
+                }
+                exportStatus.value = "Rescue copy saved. Keep the archive private and preserve the original device and key."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                exportStatus.value = "Export failed. Original files are unchanged; discard any partial archive."
+            } finally {
+                exportBusy.value = false
+            }
+        }
+    }
 
     // Listens for BT on/off changes even when user toggles via quick-settings tile
     // without leaving the app (onResume doesn't fire in that case).
@@ -162,7 +190,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 ensureIdentityExists()
-                recheckAndStart()
+                checkDatabaseAndStart()
             } catch (e: com.rezvani.mesh.backup.IdentityStorageException) {
                 DiagLogger.log(this@MainActivity, "IDENTITY STORAGE FAILED: ${e.message}")
                 identityStorageError.value = e.message ?: "Secure storage unavailable on this device."
@@ -193,6 +221,32 @@ class MainActivity : ComponentActivity() {
                     val perm by permState
                     if (storageError != null) {
                         IdentityStorageErrorScreen(message = storageError!!)
+                    } else if (databaseError.value) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text("Database recovery", style = MaterialTheme.typography.headlineSmall)
+                            Spacer(Modifier.height(16.dp))
+                            Text("Encrypted history could not be opened. No files or keys were reset. Messaging is paused to protect your data.")
+                            Spacer(Modifier.height(16.dp))
+                            Text("Export the stored database files for recovery with the original device key. The unreadable files cannot be verified; keep the archive private. Restart the app before export if it previously opened the database.")
+                            Spacer(Modifier.height(16.dp))
+                            Button(
+                                enabled = !exportBusy.value,
+                                onClick = { recoveryExportLauncher.launch("rezvan-encrypted-rescue.zip") }
+                            ) { Text("Export encrypted rescue copy") }
+                            TextButton(
+                                enabled = !exportBusy.value,
+                                onClick = { lifecycleScope.launch { checkDatabaseAndStart(retry = true) } }
+                            ) { Text("Retry opening database") }
+                            exportStatus.value?.let { Text(it) }
+                        }
+                    } else if (!databaseReady.value) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
                     } else if (!perm.allGranted) {
                         PermissionGate(
                             result = perm,
@@ -231,9 +285,29 @@ class MainActivity : ComponentActivity() {
         return darkMode
     }
 
+    private suspend fun checkDatabaseAndStart(retry: Boolean = false) {
+        if (checkingDatabase) return
+        checkingDatabase = true
+        databaseError.value = false
+        try {
+            withContext(Dispatchers.IO) { AppDatabase.checkStorage(this@MainActivity, retry) }
+            databaseReady.value = true
+            recheckAndStart()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            databaseReady.value = false
+            databaseError.value = true
+            stopService(Intent(this, RezvanRadioService::class.java))
+            DiagLogger.log(this, "Database open failed; recovery required")
+        } finally {
+            checkingDatabase = false
+        }
+    }
+
     private fun recheckAndStart() {
         permState.value = checkAll()
-        if (permState.value.allGranted) {
+        if (databaseReady.value && permState.value.allGranted) {
             tryStartRadioService()
         }
     }

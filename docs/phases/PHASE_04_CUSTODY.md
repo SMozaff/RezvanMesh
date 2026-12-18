@@ -35,3 +35,16 @@ rollback or loss. Terminal proof loss, malicious relay behavior, physical
 partition recovery, and failure injection remain to be qualified. Database
 recovery/export must not copy a live SQLite database unsafely or erase
 deduplication history.
+
+## Database recovery
+
+Startup now checks the authenticated Room open/migration before enabling normal
+UI or native delivery, including a background service restart. Missing or
+malformed stored keys are not silently replaced. A failed open enters recovery
+mode and blocks new Room handles. After the failed instance is closed, and only if the database has not
+previously opened successfully in the same process, the user can export a device-bound ZIP of the original encrypted database and
+available WAL/journal via the document picker, or retry opening the database.
+The archive does not contain the key, identity seed, or decrypted rows and
+cannot guarantee recovery if the original Keystore key is lost. Because the
+database is unreadable, its contents cannot be verified; keep the archive private. Portable
+password-encrypted backup and validated restore are separate work.

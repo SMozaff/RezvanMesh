@@ -18,6 +18,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.rezvani.mesh.MeshServiceConnection
+import com.rezvani.mesh.data.AppDatabase
 import com.rezvani.mesh.data.DbKeyProvider
 import com.rezvani.mesh.data.entities.MessageStatus
 import com.rezvani.mesh.data.repositories.MessageRepository
@@ -170,6 +171,15 @@ class RezvanRadioService : Service() {
                 try {
                     val seed = IdentityBackupHelper.loadSeed(this@RezvanRadioService)
                     if (seed != null) {
+                        try {
+                            withContext(Dispatchers.IO) { AppDatabase.checkStorage(applicationContext) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            DiagLogger.err("SERVICE", "Database unavailable; mesh delivery paused")
+                            stopSelf()
+                            return@launch
+                        }
                         DiagLogger.ble("Service seed bytes: ${seed.size}")
                         initMeshEngine(seed)
                         return@launch

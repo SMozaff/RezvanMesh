@@ -14,6 +14,10 @@ import com.rezvani.mesh.data.entities.ContactEntity
 import com.rezvani.mesh.data.entities.MessageEntity
 import com.rezvani.mesh.data.entities.DirectReceiptEntity
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
+import java.io.File
+import java.io.OutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Main Room database for Rezvan Mesh.
@@ -37,6 +41,8 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null
+        private var recoveryMode = false
+        private var everOpenedSuccessfully = false
 
         private const val DATABASE_NAME = "rezvan_mesh.db"
         private const val KEY_ALIAS = "rezvan_db_key"
@@ -118,10 +124,57 @@ abstract class AppDatabase : RoomDatabase() {
          * @param passphrase Database encryption passphrase (derived from Keystore).
          */
         fun getInstance(context: Context, passphrase: ByteArray): AppDatabase {
-            return INSTANCE ?: synchronized(this) {
+            return synchronized(this) {
+                check(!recoveryMode) { "Database recovery mode; writes disabled" }
                 val db = INSTANCE ?: buildDatabase(context, passphrase)
                 INSTANCE = db
                 db
+            }
+        }
+
+        internal fun recoveryFiles(context: Context): List<File> {
+            val database = context.getDatabasePath(DATABASE_NAME)
+            return listOf(database, File(database.path + "-wal"), File(database.path + "-journal"))
+        }
+
+        /** Force an authenticated open/migration on an IO thread before
+         * starting normal UI or radio delivery. Recovery and export share
+         * the monitor so no new handle can open during the rescue copy.
+         */
+        @Synchronized
+        fun checkStorage(context: Context, retry: Boolean = false) {
+            check(!recoveryMode || retry) { "Database recovery mode; explicit retry required" }
+            recoveryMode = false
+            try {
+                val key = DbKeyProvider.getOrCreateKey(context)
+                getInstance(context, key).openHelper.writableDatabase
+                everOpenedSuccessfully = true
+            } catch (error: Throwable) {
+                if (error !is Exception && error !is LinkageError) throw error
+                recoveryMode = true
+                // Do not export if the connection could not be closed.
+                if (runCatching { INSTANCE?.close() }.isSuccess) INSTANCE = null
+                throw IllegalStateException("Authenticated database open failed", error)
+            }
+        }
+
+        /** Device-bound forensic rescue: no seed, passphrase or decrypted
+         * rows are exported. WAL/journal are copied only with Room closed.
+         * This is not a portable backup or an automatic restore mechanism.
+         */
+        @Synchronized
+        fun exportRecoveryArchive(context: Context, output: OutputStream) {
+            check(recoveryMode && INSTANCE == null && !everOpenedSuccessfully) {
+                "Restart the application before rescue export so no prior Room clients remain"
+            }
+            val files = recoveryFiles(context).filter { it.isFile }
+            check(files.isNotEmpty()) { "No database files available" }
+            ZipOutputStream(output).use { zip ->
+                for (file in files) {
+                    zip.putNextEntry(ZipEntry(file.name))
+                    file.inputStream().use { it.copyTo(zip) }
+                    zip.closeEntry()
+                }
             }
         }
 
@@ -174,6 +227,7 @@ abstract class AppDatabase : RoomDatabase() {
         /**
          * Closes and clears the database instance (for testing or reset).
          */
+        @Synchronized
         fun destroyInstance() {
             INSTANCE?.close()
             INSTANCE = null
