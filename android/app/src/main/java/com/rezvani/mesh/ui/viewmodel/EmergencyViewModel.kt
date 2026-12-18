@@ -42,7 +42,7 @@ class EmergencyViewModel(application: Application) : AndroidViewModel(applicatio
     private fun SendResult.toEmergencyStatus(): EmergencySendStatus = when (this) {
         is SendResult.Queued -> EmergencySendStatus.Queued(
             if (peerCount == 1) {
-                "Alert queued for 1 nearby mesh peer. Delivery is not yet confirmed."
+                "Alert queued for 1 nearby mesh peer. Propagation and recipient receipt are not measured."
             } else {
                 "Alert queued for $peerCount nearby mesh peers. Delivery is not yet confirmed."
             }
