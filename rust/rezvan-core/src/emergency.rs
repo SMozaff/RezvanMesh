@@ -3,6 +3,8 @@ use rezvan_common::NodeId;
 
 pub const MAX_BODY: usize = 512;
 pub const TTL: u8 = 8;
+pub const RECEIPT: u8 = 0x0D;
+pub const MAX_CONFIRMATIONS: usize = 64;
 const WINDOW: u64 = 120;
 const MAX_TRACKED: usize = 256;
 const MAX_PER_ORIGIN: usize = 2;
@@ -14,6 +16,8 @@ pub struct Seen {
     pub id: [u8; 16],
     pub expires: u64,
     pub accepted: u64,
+    #[serde(default)]
+    pub confirmations: Vec<NodeId>,
 }
 
 pub struct Alert<'a> {
@@ -84,6 +88,7 @@ pub fn admit(seen: &mut Vec<Seen>, sender: NodeId, alert: &Alert<'_>, now: u64) 
         id: alert.id,
         expires: alert.expires,
         accepted: now,
+        confirmations: Vec::new(),
     });
     true
 }

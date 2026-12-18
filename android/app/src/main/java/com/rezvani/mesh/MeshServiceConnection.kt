@@ -135,7 +135,9 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
                     content = String(msg.content, Charsets.UTF_8)
                 )
                 remember(msg)
-                null
+                if (messageType == 3 && msg.conversationId.size == 16) {
+                    ReceiptAcknowledgementRequest(msg.senderId.copyOf(), msg.conversationId.copyOf(), emergency = true)
+                } else null
             }
         } catch (e: CancellationException) {
             throw e
@@ -197,5 +199,6 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
 
 data class ReceiptAcknowledgementRequest(
     val originalSender: ByteArray,
-    val protocolMessageId: ByteArray
+    val protocolMessageId: ByteArray,
+    val emergency: Boolean = false
 )

@@ -544,6 +544,43 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeBuildMessageReceivedAck(
 }
 
 #[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeBuildEmergencyReceipt(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    sender: JByteArray,
+    id: JByteArray,
+) -> jbyteArray {
+    let Ok(sender) = jbytearray_to_array::<8>(&mut env, &sender) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(id) = jbytearray_to_array::<16>(&mut env, &id) else {
+        return std::ptr::null_mut();
+    };
+    let Some(actions) = with_engine(core_ptr, |engine| engine.build_emergency_receipt(sender, id))
+    else {
+        return std::ptr::null_mut();
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_to_jbytearray(&mut env, &action::serialize_actions(&actions))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeEmergencyReceiptStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+) -> jbyteArray {
+    let Some(status) = with_engine(core_ptr, |engine| engine.emergency_receipt_status()) else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &status).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendBroadcast(
     mut env: JNIEnv,
     _class: JClass,

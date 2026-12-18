@@ -69,6 +69,8 @@ object MeshCore {
     /** Never downgrades to a legacy envelope; durable outbox only. */
     @JvmStatic external fun nativeSendReliableMessage(corePtr: Long, recipientId: ByteArray, messageId: ByteArray, createdAtMs: Long, messageKind: Int, body: ByteArray): ByteArray?
     @JvmStatic external fun nativeBuildMessageReceivedAck(corePtr: Long, originalSender: ByteArray, messageId: ByteArray, createdAtMs: Long): ByteArray?
+    @JvmStatic external fun nativeBuildEmergencyReceipt(corePtr: Long, sender: ByteArray, id: ByteArray): ByteArray?
+    @JvmStatic external fun nativeEmergencyReceiptStatus(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeSendBroadcast(corePtr: Long, message: ByteArray): ByteArray?
     @JvmStatic external fun nativeGetKeyBundle(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeWifiLinkProof(corePtr: Long, transcript: ByteArray): ByteArray?

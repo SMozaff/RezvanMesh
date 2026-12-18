@@ -597,7 +597,8 @@ class RezvanRadioService : Service() {
                     onMessage = { msg ->
                         val receipt = (meshConnection ?: backgroundConnection).addReceivedMessage(msg)
                         if (receipt != null) {
-                            sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
+                            if (receipt.emergency) sendEmergencyReceipt(receipt.originalSender, receipt.protocolMessageId)
+                            else sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
                         }
                     },
                     onAck = { protocolMessageId, ackSender ->
@@ -702,6 +703,23 @@ class RezvanRadioService : Service() {
             }
         }
         DiagLogger.ble("Receipt acknowledgement failed after $maxAttempts attempts")
+    }
+
+    private suspend fun sendEmergencyReceipt(sender: ByteArray, id: ByteArray) {
+        val ptr = enginePtr
+        val radio = radioController ?: return
+        if (ptr == 0L) return
+        val actions = withContext(Dispatchers.IO) {
+            com.rezvani.mesh.MeshCore.nativeBuildEmergencyReceipt(ptr, sender, id)
+        } ?: return
+        if (!withContext(Dispatchers.IO) { saveEngineState() } || isDestroyed.get()) return
+        ActionDispatcher.dispatch(actions, radio)
+    }
+
+    suspend fun emergencyReceiptStatus(): ByteArray? = withContext(Dispatchers.IO) {
+        val ptr = enginePtr
+        if (ptr == 0L || isDestroyed.get()) null
+        else com.rezvani.mesh.MeshCore.nativeEmergencyReceiptStatus(ptr)
     }
 
     /** Submits a signed emergency broadcast to the local mesh transport. */

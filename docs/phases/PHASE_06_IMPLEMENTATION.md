@@ -37,8 +37,12 @@ signatures authenticate immediate and original senders; not an emergency
 authority credential. BLE/Wi-Fi local queues reserve bounded emergency capacity
 and prioritize alerts behind the in-flight head without interrupting it.
 Local admission, propagation and recipient confirmation are distinct: UI
-reports only local queue acceptance, not observed propagation or receipt.
-No end-to-end emergency receipt protocol, no guaranteed delivery, no durable
-broadcast outbox. Device clock integrity and physical tests remain required.
+reports local queue acceptance and distinct signed peer receipt claims per
+active local alert. RZE receipt type 0x0D binds the signed peer to the original
+sender, alert ID and expiration; receivers emit only after Room storage.
+Relays admit receipts only for locally observed alerts and cap distinct receipt
+senders to 64 per alert. Receipts are best effort and authenticated peer claims,
+not proof of human reading or total recipient population. No guaranteed delivery,
+no durable broadcast outbox or receipt retransmission after process death. Device clock integrity and physical tests remain required.
 
 Phase 06 is an implementation increment, not a release qualification result.

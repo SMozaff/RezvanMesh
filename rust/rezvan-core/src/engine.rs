@@ -457,6 +457,7 @@ impl MeshEngine {
                 | PACKET_TYPE_SIGNED_DIRECT
                 | PACKET_TYPE_CUSTODY_ACK
                 | crate::managed_channel::ADVERT
+                | crate::emergency::RECEIPT
         );
 
         // The frame must be *exactly* as long as the header claims, for signed
@@ -700,6 +701,7 @@ impl MeshEngine {
                         | PACKET_TYPE_MESSAGE_ACK
                         | PACKET_TYPE_SIGNED_DIRECT
                         | crate::managed_channel::ADVERT
+                        | crate::emergency::RECEIPT
                 )
                 || header.destination != original.destination
                 || (relay_queue::is_durable_type(original.packet_type)
@@ -756,6 +758,43 @@ impl MeshEngine {
             }
         }
 
+        if header.packet_type == crate::emergency::RECEIPT {
+            let payload = &raw_packet[MeshPacketHeader::SIZE..payload_end];
+            if payload.len() != 24
+                || header.destination == [0; 8]
+                || header.destination == header.originator
+                || header.ttl == 0
+                || header.ttl > crate::emergency::TTL
+            {
+                return (None, Vec::new());
+            }
+            let Some(key) = self.sessions.peer_ed25519_identity(&header.originator) else {
+                return (None, Vec::new());
+            };
+            if !self.sessions.link_peer_allowed(&header.originator, &key) {
+                return (None, Vec::new());
+            }
+            let now = relay_queue::now_secs();
+            let id: [u8; 16] = payload[..16].try_into().unwrap();
+            let expiry = u64::from_be_bytes(payload[16..].try_into().unwrap());
+            let Some(alert) = self.emergency_seen.iter_mut().find(|alert| {
+                alert.sender == header.destination
+                    && alert.id == id
+                    && alert.expires == expiry
+                    && expiry > now
+            }) else {
+                return (None, Vec::new());
+            };
+            // Only admit one signed receipt per peer and accepted alert at
+            // this node. Unrelated receipts cannot consume relay capacity.
+            if alert.confirmations.len() >= crate::emergency::MAX_CONFIRMATIONS
+                || alert.confirmations.contains(&header.originator)
+            {
+                return (None, Vec::new());
+            }
+            alert.confirmations.push(header.originator);
+        }
+
         if header.packet_type == crate::managed_channel::ADVERT {
             if payload_end - MeshPacketHeader::SIZE > 1024 {
                 return (None, Vec::new());
@@ -786,6 +825,7 @@ impl MeshEngine {
                 | PACKET_TYPE_MESSAGE_ACK
                 | PACKET_TYPE_SIGNED_DIRECT
                 | crate::managed_channel::ADVERT
+                | crate::emergency::RECEIPT
         );
         if is_relay_candidate {
             // An exact repeat from the same upstream relay can regenerate
@@ -1259,6 +1299,18 @@ impl MeshEngine {
                     Vec::new(),
                 )
             }
+            crate::emergency::RECEIPT => {
+                // Receipt admission above updates persisted distinct peers.
+                // A diagnostic action causes the Android durable checkpoint.
+                (
+                    None,
+                    vec![Action::DiagLog {
+                        tag: "EMERGENCY".into(),
+                        level: 1,
+                        message: "Authenticated emergency receipt admitted".into(),
+                    }],
+                )
+            }
             crate::managed_channel::ADVERT => {
                 if let Ok(meta) = serde_json::from_slice::<crate::managed_channel::Metadata>(
                     &raw_packet[MeshPacketHeader::SIZE..payload_end],
@@ -1682,6 +1734,51 @@ impl MeshEngine {
         }]
     }
 
+    /// Called only after Android has stored the emergency alert.
+    pub fn build_emergency_receipt(&mut self, sender: NodeId, id: MessageId) -> Vec<Action> {
+        let now = relay_queue::now_secs();
+        if sender == self.node_id {
+            return Vec::new();
+        }
+        let Some(alert) = self.emergency_seen.iter().find(|alert| {
+            alert.sender == sender && alert.id == id && alert.expires > now
+        }) else {
+            return Vec::new();
+        };
+        let mut payload = id.to_vec();
+        payload.extend_from_slice(&alert.expires.to_be_bytes());
+        let packet = self.build_signed_packet(
+            crate::emergency::RECEIPT,
+            crate::emergency::TTL,
+            &sender,
+            &payload,
+        );
+        let target = MeshPacketHeader::deserialize(&packet)
+            .map(|header| header.next_hop)
+            .unwrap_or(sender);
+        vec![Action::SendBlePacket {
+            target,
+            data: packet,
+        }]
+    }
+
+    pub fn emergency_receipt_status(&self) -> Vec<u8> {
+        let now = relay_queue::now_secs();
+        let statuses: Vec<_> = self
+            .emergency_seen
+            .iter()
+            .filter(|alert| alert.sender == self.node_id && alert.expires > now)
+            .map(|alert| {
+                serde_json::json!({
+                    "id": alert.id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    "confirmed": alert.confirmations.len(),
+                    "expires": alert.expires
+                })
+            })
+            .collect();
+        serde_json::to_vec(&statuses).unwrap_or_default()
+    }
+
     /// Build an encrypted, Ed25519-signed receipt acknowledgement after the
     /// Android receiver has durably persisted the original message.
     pub fn build_received_ack(
@@ -1871,7 +1968,10 @@ impl MeshEngine {
         self.emergency_seen = state
             .emergency_seen
             .into_iter()
-            .filter(|entry| entry.expires > now)
+            .filter(|entry| {
+                entry.expires > now
+                    && entry.confirmations.len() <= crate::emergency::MAX_CONFIRMATIONS
+            })
             .take(256)
             .collect();
         for receipt in state.custody_receipts {

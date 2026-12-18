@@ -275,3 +275,29 @@ fn phase02_star_partition_ages_and_reconverges() {
     assert_eq!(star.messages.len(), 1);
     assert_eq!(star.messages[0].0, 4);
 }
+
+#[test]
+fn phase06_emergency_receipt_is_distinct_and_multihop() {
+    let mut line = Line::new();
+    line.discover();
+    let sender = line.engines[0].node_id();
+    let actions = line.engines[0].send_broadcast(b"emergency");
+    line.deliver(0, actions, 70_000_000);
+    let id = line
+        .messages
+        .iter()
+        .find(|(receiver, _)| *receiver == 2)
+        .unwrap()
+        .1
+        .conversation_id;
+    let receipt = line.engines[2].build_emergency_receipt(sender, id);
+    line.deliver(2, receipt, 70_001_000);
+    let repeat = line.engines[2].build_emergency_receipt(sender, id);
+    line.deliver(2, repeat, 70_002_000);
+    let status: serde_json::Value =
+        serde_json::from_slice(&line.engines[0].emergency_receipt_status()).unwrap();
+    assert_eq!(status[0]["confirmed"], 1);
+    assert!(line.engines[2]
+        .build_emergency_receipt(sender, [0; 16])
+        .is_empty());
+}
