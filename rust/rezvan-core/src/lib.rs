@@ -408,6 +408,8 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendMessageV1(
         rezvan_common::DIRECT_KIND_TEXT
             | rezvan_common::DIRECT_KIND_VOICE
             | rezvan_common::DIRECT_KIND_ATTACHMENT
+            | rezvan_common::DIRECT_KIND_MANIFEST
+            | rezvan_common::DIRECT_KIND_CHUNK
     ) || created_at_ms <= 0
     {
         return std::ptr::null_mut();
@@ -496,6 +498,8 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendReliableMessage(
         rezvan_common::DIRECT_KIND_TEXT
             | rezvan_common::DIRECT_KIND_VOICE
             | rezvan_common::DIRECT_KIND_ATTACHMENT
+            | rezvan_common::DIRECT_KIND_MANIFEST
+            | rezvan_common::DIRECT_KIND_CHUNK
     ) || created_at_ms <= 0
     {
         return std::ptr::null_mut();

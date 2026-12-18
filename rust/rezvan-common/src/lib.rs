@@ -21,9 +21,14 @@ pub const CAPABILITY_FORMAT_VERSION: u8 = 0x01;
 pub const CAP_MESSAGE_ID_AND_ACK: u32 = 1;
 pub const CAP_SIGNED_DIRECT: u32 = 2;
 pub const CAP_DIRECT_MEDIA: u32 = 4;
+pub const CAP_MULTIPART_MEDIA: u32 = 8;
 pub const DIRECT_KIND_TEXT: u8 = 0;
 pub const DIRECT_KIND_VOICE: u8 = 8;
 pub const DIRECT_KIND_ATTACHMENT: u8 = 9;
+pub const DIRECT_KIND_MANIFEST: u8 = 10;
+pub const DIRECT_KIND_CHUNK: u8 = 11;
+pub const MAX_TRANSFER_BYTES: usize = 512 * 1024;
+pub const TRANSFER_CHUNK_BYTES: usize = 8192 - 18;
 pub const MAX_DIRECT_BODY: usize = 16 * 1024;
 pub const MAX_MEDIA_PAYLOAD: usize = 8 * 1024;
 pub const MEDIA_HEADER_SIZE: usize = 41;
@@ -39,6 +44,8 @@ pub fn valid_direct_body(kind: u8, body: &[u8]) -> bool {
     let format = match kind {
         DIRECT_KIND_VOICE => 1,
         DIRECT_KIND_ATTACHMENT => 2,
+        DIRECT_KIND_MANIFEST => 3,
+        DIRECT_KIND_CHUNK => 4,
         _ => return false,
     };
     if body.len() <= MEDIA_HEADER_SIZE
@@ -50,7 +57,25 @@ pub fn valid_direct_body(kind: u8, body: &[u8]) -> bool {
     }
     let payload = &body[MEDIA_HEADER_SIZE..];
     let length = u32::from_be_bytes([body[5], body[6], body[7], body[8]]) as usize;
-    length == payload.len() && Sha256::digest(payload)[..] == body[9..MEDIA_HEADER_SIZE]
+    if length != payload.len() || Sha256::digest(payload)[..] != body[9..MEDIA_HEADER_SIZE] {
+        return false;
+    }
+    match kind {
+        DIRECT_KIND_MANIFEST => {
+            if payload.len() != 53 || payload[..16] == [0; 16] || !matches!(payload[16], 1..=3) {
+                return false;
+            }
+            let size = u32::from_be_bytes([payload[17], payload[18], payload[19], payload[20]]);
+            (1..=MAX_TRANSFER_BYTES).contains(&(size as usize))
+        }
+        DIRECT_KIND_CHUNK => {
+            payload.len() > 18
+                && payload[..16] != [0; 16]
+                && (u16::from_be_bytes([payload[16], payload[17]]) as usize)
+                    < MAX_TRANSFER_BYTES.div_ceil(TRANSFER_CHUNK_BYTES)
+        }
+        _ => true,
+    }
 }
 
 /// Encrypted payload carried by a Gate 1 direct-message packet. The message

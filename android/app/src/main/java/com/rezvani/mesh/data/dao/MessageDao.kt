@@ -89,8 +89,15 @@ interface MessageDao {
 
     @Query("""
         SELECT * FROM messages WHERE deliveryManaged = 1 AND isOutgoing = 1
-        AND senderId = :owner AND type IN (0, 8, 9) AND status IN (0, 1)
+        AND senderId = :owner AND type IN (0, 8, 9, 10, 11) AND status IN (0, 1)
         AND remoteReceivedAtMs IS NULL AND nextAttemptAtMs <= :now
+        AND (type != 11 OR EXISTS(
+            SELECT 1 FROM messages AS manifest WHERE manifest.type = 10
+            AND manifest.senderId = messages.senderId
+            AND manifest.recipientNodeId = messages.recipientNodeId
+            AND manifest.protocolMessageId = substr(messages.content, 1, 32)
+            AND manifest.remoteReceivedAtMs IS NOT NULL
+        ))
         ORDER BY nextAttemptAtMs ASC, timestamp ASC, id ASC LIMIT :limit
     """)
     suspend fun dueDirect(owner: String, now: Long, limit: Int): List<MessageEntity>
@@ -112,7 +119,7 @@ interface MessageDao {
 
     @Query("""
         UPDATE messages SET senderId = :owner, deliveryManaged = 1, deliveryAttempts = 0,
-        nextAttemptAtMs = 0, retryStartedAtMs = :now, status = 0 WHERE id = :id AND isOutgoing = 1 AND type IN (0, 8, 9)
+        nextAttemptAtMs = 0, retryStartedAtMs = :now, status = 0 WHERE id = :id AND isOutgoing = 1 AND type IN (0, 8, 9, 10, 11)
         AND status IN (4, 6) AND remoteReceivedAtMs IS NULL AND protocolMessageId IS NOT NULL
         AND recipientNodeId IS NOT NULL AND (senderId = :owner OR senderId = '')
     """)
@@ -159,7 +166,7 @@ interface MessageDao {
 
     @Query("""
         SELECT * FROM messages 
-        WHERE conversationId = :conversationId 
+        WHERE conversationId = :conversationId AND type != 11 
         ORDER BY timestamp DESC 
         LIMIT :limit OFFSET :offset
     """)
@@ -188,13 +195,13 @@ interface MessageDao {
     """)
     suspend fun getLastMessageForConversation(conversationId: String): MessageEntity?
 
-    @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId AND isOutgoing = 0 AND status != 3")
+    @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId AND isOutgoing = 0 AND type != 11 AND status != 3")
     suspend fun getUnreadCount(conversationId: String): Int
 
     @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId AND isOutgoing = 0 AND status != 3")
     fun getUnreadCountFlow(conversationId: String): Flow<Int>
 
-    @Query("UPDATE messages SET status = 3 WHERE conversationId = :conversationId AND isOutgoing = 0")
+    @Query("UPDATE messages SET status = 3 WHERE conversationId = :conversationId AND isOutgoing = 0 AND type != 11")
     suspend fun markAllAsRead(conversationId: String)
 
     @Query("DELETE FROM messages WHERE id = :messageId")
@@ -203,13 +210,22 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteConversation(conversationId: String)
 
-    @Query("DELETE FROM messages WHERE timestamp < :olderThan AND NOT (deliveryManaged = 1 AND isOutgoing = 1 AND status IN (0, 1))")
+    @Query("DELETE FROM messages WHERE timestamp < :olderThan AND type NOT IN (10, 11) AND NOT (deliveryManaged = 1 AND isOutgoing = 1 AND status IN (0, 1))")
     suspend fun deleteMessagesOlderThan(olderThan: Long): Int
 
-    @Query("SELECT COUNT(*) FROM messages WHERE type IN (8, 9)")
+    @Query("SELECT * FROM messages WHERE senderId = :sender AND type = 11 AND substr(content, 1, 32) = :transferId")
+    suspend fun transferChunks(sender: String, transferId: String): List<MessageEntity>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE type = 11 AND isOutgoing = 0 AND substr(content, 34) = 'pending'")
+    suspend fun reservedReceipts(): Int
+
+    @Query("SELECT COUNT(*) FROM messages WHERE senderId = :sender AND type = 11 AND isOutgoing = 0 AND substr(content, 34) = 'pending'")
+    suspend fun reservedReceiptsForSender(sender: String): Int
+
+    @Query("SELECT COUNT(*) FROM messages WHERE type IN (8, 9, 10, 11)")
     suspend fun mediaCount(): Int
 
-    @Query("SELECT COUNT(*) FROM messages WHERE type IN (8, 9) AND conversationId = :peer")
+    @Query("SELECT COUNT(*) FROM messages WHERE type IN (8, 9, 10, 11) AND conversationId = :peer")
     suspend fun mediaCountForPeer(peer: String): Int
 
     @Query("SELECT COUNT(*) FROM messages")
@@ -217,7 +233,7 @@ interface MessageDao {
 
     @Query("""
         SELECT SUM(LENGTH(content)) FROM messages 
-        WHERE type IN (0, 1, 8, 9)
+        WHERE type IN (0, 1, 8, 9, 10, 11)
     """)
     suspend fun getTotalTextStorageUsed(): Long
 }
