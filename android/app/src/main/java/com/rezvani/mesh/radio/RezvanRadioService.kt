@@ -710,7 +710,8 @@ class RezvanRadioService : Service() {
         return try {
             val result = withContext(Dispatchers.IO) {
                 com.rezvani.mesh.MeshCore.nativeSendBroadcast(enginePtr, message)
-            } ?: return SendResult.Failed("Mesh engine did not create an emergency packet")
+            } ?: return SendResult.Failed("Emergency alert rejected or rate limit reached")
+            if (!withContext(Dispatchers.IO) { saveEngineState() }) return SendResult.Failed("Could not persist emergency state")
             ActionDispatcher.dispatch(result, radioController!!)
         } catch (e: Exception) {
             DiagLogger.err("SERVICE", "Broadcast error: ${e.message}", e)
@@ -724,11 +725,32 @@ class RezvanRadioService : Service() {
         return try {
             val result = withContext(Dispatchers.IO) {
                 com.rezvani.mesh.MeshCore.nativeSendChannelMessage(enginePtr, channelId, message)
-            } ?: return SendResult.Failed("No channel key is available for this channel")
+            } ?: return SendResult.Failed("No current channel membership is available")
+            if (!withContext(Dispatchers.IO) { saveEngineState() }) return SendResult.Failed("Could not persist channel state")
             ActionDispatcher.dispatch(result, radioController!!)
         } catch (e: Exception) {
             DiagLogger.err("SERVICE", "Channel send error: ${e.message}", e)
             SendResult.Failed(e.message ?: "Could not submit channel message to the mesh")
+        }
+    }
+
+    private val channelCommandLock = kotlinx.coroutines.sync.Mutex()
+
+    suspend fun managedChannelCommand(op: Int, data: ByteArray = ByteArray(0)): ByteArray? {
+        channelCommandLock.lock()
+        try {
+            val ptr = enginePtr
+            if (ptr == 0L || isDestroyed.get()) return null
+            return withContext(Dispatchers.IO) {
+                val result = com.rezvani.mesh.MeshCore.nativeManagedChannelControl(ptr, op, data)
+                // Even a refused import may have consumed an Olm ratchet key.
+                if (op != 0 && !saveEngineState()) {
+                    stopSelf()
+                    null
+                } else result
+            }
+        } finally {
+            channelCommandLock.unlock()
         }
     }
 
