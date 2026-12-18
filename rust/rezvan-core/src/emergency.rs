@@ -117,6 +117,13 @@ pub fn admit(seen: &mut Vec<Seen>, sender: NodeId, alert: &Alert<'_>, now: u64) 
     true
 }
 
+/// Separate emergency Room journal IDs from the wire alert ID.
+pub fn journal_id(sender: NodeId, id: [u8; 16]) -> [u8; 16] {
+    rezvan_crypto::sha256_parts(&[b"rezvanmesh/emergency-room/v1", &sender, &id])[..16]
+        .try_into()
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,11 +140,4 @@ mod tests {
         let third = encode([3; 16], 104, b"alert").unwrap();
         assert!(!admit(&mut seen, [1; 8], &parse(&third, 104).unwrap(), 104));
     }
-}
-
-/// Separate emergency Room journal IDs from the wire alert ID.
-pub fn journal_id(sender: NodeId, id: [u8; 16]) -> [u8; 16] {
-    rezvan_crypto::sha256_parts(&[b"rezvanmesh/emergency-room/v1", &sender, &id])[..16]
-        .try_into()
-        .unwrap()
 }

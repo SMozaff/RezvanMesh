@@ -858,7 +858,6 @@ impl MeshEngine {
                 if alert.receipt_forward_attempts >= 512 {
                     return (None, Vec::new());
                 }
-                alert.receipt_forward_attempts += 1;
             }
         }
 
@@ -942,6 +941,14 @@ impl MeshEngine {
                 // Already relayed this exact (originator, sequence) before
                 // -- drop silently to prevent relay loops/duplicate floods.
                 return (None, Vec::new());
+            }
+
+            if header.packet_type == crate::emergency::RECEIPT && header.destination != self.node_id {
+                let payload = &raw_packet[MeshPacketHeader::SIZE..payload_end];
+                let id: [u8; 16] = payload[..16].try_into().unwrap();
+                if let Some(alert) = self.emergency_seen.iter_mut().find(|alert| alert.sender == header.destination && alert.id == id) {
+                    alert.receipt_forward_attempts += 1;
+                }
             }
 
             let addressed_to_us = header.destination == self.node_id;
@@ -2639,12 +2646,15 @@ impl MeshEngine {
             level: 1,
             message: "Channel sync processed".into(),
         };
+        let Ok(plain) = self.sessions.decrypt(&sender, payload) else {
+            return vec![checkpoint()];
+        };
         if header.packet_type == SYNC_ACK {
-            if payload.len() != 12 {
-                return Vec::new();
+            if plain.len() != 12 {
+                return vec![checkpoint()];
             }
-            let id = u32::from_be_bytes(payload[..4].try_into().unwrap());
-            let epoch = u64::from_be_bytes(payload[4..].try_into().unwrap());
+            let id = u32::from_be_bytes(plain[..4].try_into().unwrap());
+            let epoch = u64::from_be_bytes(plain[4..].try_into().unwrap());
             for channel in &mut self.managed_channels {
                 if channel.meta.id == id
                     && channel.epoch == epoch
@@ -2662,9 +2672,6 @@ impl MeshEngine {
             }
             return vec![checkpoint()];
         }
-        let Ok(plain) = self.sessions.decrypt(&sender, payload) else {
-            return vec![checkpoint()];
-        };
         let Ok(mut incoming) = serde_json::from_slice::<Channel>(&plain) else {
             return vec![checkpoint()];
         };
@@ -2725,7 +2732,10 @@ impl MeshEngine {
         }
         let mut ack = incoming.meta.id.to_be_bytes().to_vec();
         ack.extend_from_slice(&incoming.epoch.to_be_bytes());
-        vec![self.channel_control_action(SYNC_ACK, sender, &ack)]
+        let Ok(encrypted) = self.sessions.encrypt(&sender, &ack) else {
+            return vec![checkpoint()];
+        };
+        vec![self.channel_control_action(SYNC_ACK, sender, &encrypted)]
     }
 
     // ── Private helpers ─────────────────────────────────────────────────────
