@@ -36,6 +36,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rezvani.mesh.backup.IdentityBackupHelper
+import com.rezvani.mesh.backup.IdentityArchive
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.rezvani.mesh.data.AppDatabase
 import com.rezvani.mesh.radio.RezvanRadioService
 import com.rezvani.mesh.ui.navigation.MainScreenWithBottomNav
@@ -72,6 +76,9 @@ class MainActivity : ComponentActivity() {
     // unencrypted storage (see IdentityStorageException / security audit
     // finding #6) or proceeding with no identity at all.
     private val identityStorageError = mutableStateOf<String?>(null)
+    private val identitySetupRequired = mutableStateOf(false)
+    private val identitySetupBusy = mutableStateOf(false)
+    private val identitySetupStatus = mutableStateOf<String?>(null)
     private val databaseReady = mutableStateOf(false)
     private val databaseError = mutableStateOf(false)
     private val exportBusy = mutableStateOf(false)
@@ -190,8 +197,7 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             try {
-                ensureIdentityExists()
-                checkDatabaseAndStart()
+                if (checkIdentityOrRequireSetup()) checkDatabaseAndStart()
             } catch (e: com.rezvani.mesh.backup.IdentityStorageException) {
                 DiagLogger.log(this@MainActivity, "IDENTITY STORAGE FAILED: ${e.message}")
                 identityStorageError.value = e.message ?: "Secure storage unavailable on this device."
@@ -224,6 +230,10 @@ class MainActivity : ComponentActivity() {
                     val perm by permState
                     if (storageError != null) {
                         IdentityStorageErrorScreen(message = storageError!!)
+                    } else if (identitySetupRequired.value) {
+                        IdentitySetupScreen(identitySetupBusy.value, identitySetupStatus.value,
+                            onCreate = { completeIdentitySetup(null, null) },
+                            onRestore = { uri, password -> completeIdentitySetup(uri, password) })
                     } else if (databaseError.value) {
                         Column(
                             modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -439,25 +449,76 @@ class MainActivity : ComponentActivity() {
         this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
     private fun hasBluetoothPermission() = hasScanPermission() && hasAdvertisePermission() && hasConnectPermission()
 
-    private suspend fun ensureIdentityExists() {
-        val existing = withContext(Dispatchers.IO) { IdentityBackupHelper.loadSeed(this@MainActivity) }
-        if (existing == null) {
-            val established = withContext(Dispatchers.IO) {
-                java.io.File(filesDir, "mesh_engine_state.bin").exists() ||
-                    AppDatabase.recoveryFiles(this@MainActivity).any { it.exists() } ||
-                    getSharedPreferences("rezvan_delivery_guard", Context.MODE_PRIVATE)
-                        .getBoolean("native_state_initialized", false)
-            }
-            if (established) throw com.rezvani.mesh.backup.IdentityStorageException(
+    private fun establishedStateExists(): Boolean =
+        getSharedPreferences("rezvan_settings", Context.MODE_PRIVATE).getBoolean("onboarding_complete", false) ||
+            java.io.File(filesDir, "mesh_engine_state.bin").exists() ||
+            AppDatabase.recoveryFiles(this).any { it.exists() } ||
+            getSharedPreferences("rezvan_delivery_guard", Context.MODE_PRIVATE)
+                .getBoolean("native_state_initialized", false)
+
+    private suspend fun checkIdentityOrRequireSetup(): Boolean {
+        val existing = withContext(Dispatchers.IO) {
+            IdentityBackupHelper.loadSeed(this@MainActivity)
+        }
+        if (existing != null) {
+            existing.fill(0)
+            return true
+        }
+        if (withContext(Dispatchers.IO) { establishedStateExists() }) {
+            throw com.rezvani.mesh.backup.IdentityStorageException(
                 "Identity seed is missing; existing encrypted state was preserved."
             )
-            // Identity is always a securely generated random seed -- never
-            // derived from a hardware identifier like the MAC address (see
-            // security audit finding #2: MAC-derived keys are guessable and
-            // let an attacker recompute this device's private identity keys).
-            val seed = IdentityBackupHelper.generateSeed()
-            IdentityBackupHelper.saveSeed(this, seed)
-            DiagLogger.log(this, "Identity seed saved")
+        }
+        identitySetupRequired.value = true
+        return false
+    }
+
+    private fun completeIdentitySetup(uri: Uri?, password: CharArray?) {
+        if (identitySetupBusy.value || !identitySetupRequired.value) {
+            password?.fill('\u0000')
+            return
+        }
+        identitySetupBusy.value = true
+        identitySetupStatus.value = null
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val recovered = if (uri != null && password != null) {
+                        val input = contentResolver.openInputStream(uri) ?: error("Cannot open recovery file")
+                        input.use { IdentityArchive.read(it, password) }
+                    } else null
+                    val seed = recovered?.seed ?: IdentityBackupHelper.generateSeed()
+                    try {
+                        val actual = MeshCore.nativeIdentityNodeId(seed) ?: error("Cannot derive identity")
+                        require(actual.size == 8 && (recovered == null || actual.contentEquals(recovered.nodeId))) {
+                            "Recovery identity does not match"
+                        }
+                        // A second Activity or delayed import must never replace a seed.
+                        synchronized(IdentityBackupHelper) {
+                            val current = IdentityBackupHelper.loadSeed(this@MainActivity)
+                            if (current != null) {
+                                current.fill(0)
+                                error("An identity already exists")
+                            }
+                            check(!establishedStateExists()) { "Existing encrypted state must be preserved" }
+                            IdentityBackupHelper.saveSeed(this@MainActivity, seed)
+                        }
+                    } finally {
+                        seed.fill(0)
+                    }
+                }
+                identitySetupRequired.value = false
+                checkDatabaseAndStart()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                identitySetupStatus.value = "Identity setup rejected. Check password, file and device state. Existing data was not replaced."
+            } catch (_: UnsatisfiedLinkError) {
+                identitySetupStatus.value = "Native identity support is unavailable; no identity was imported."
+            } finally {
+                password?.fill('\u0000')
+                identitySetupBusy.value = false
+            }
         }
     }
 
@@ -697,5 +758,60 @@ private fun PermissionRow(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun IdentitySetupScreen(
+    busy: Boolean,
+    status: String?,
+    onCreate: () -> Unit,
+    onRestore: (Uri, CharArray) -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    var pending by remember { mutableStateOf<CharArray?>(null) }
+    var restoring by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val secret = pending
+        pending = null
+        if (uri != null && secret != null) onRestore(uri, secret) else secret?.fill('\u0000')
+    }
+    DisposableEffect(Unit) { onDispose { pending?.fill('\u0000') } }
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text("Mesh identity", style = MaterialTheme.typography.headlineMedium)
+        Spacer(Modifier.height(16.dp))
+        Text("Create a new identity or recover your existing identity using a password-encrypted identity file.")
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onCreate, enabled = !busy && pending == null, modifier = Modifier.fillMaxWidth()) {
+            Text("Create new identity")
+        }
+        TextButton(onClick = { restoring = true }, enabled = !busy && pending == null) { Text("Recover identity") }
+        if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    }
+    if (restoring) {
+        AlertDialog(
+            onDismissRequest = { restoring = false; password = "" },
+            title = { Text("Recover mesh identity") },
+            text = {
+                Column {
+                    Text("Restore only on a fresh installation. Stop using the old device with this identity. Contacts must re-establish sessions; history and keys for previous conversations are not restored.")
+                    OutlinedTextField(password, { password = it.take(256) }, label = { Text("Recovery password") },
+                        visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = password.length >= 12, onClick = {
+                    pending = password.toCharArray()
+                    password = ""
+                    restoring = false
+                    picker.launch(arrayOf("*/*"))
+                }) { Text("Choose encrypted identity file") }
+            },
+            dismissButton = { TextButton(onClick = { restoring = false; password = "" }) { Text("Cancel") } }
+        )
     }
 }

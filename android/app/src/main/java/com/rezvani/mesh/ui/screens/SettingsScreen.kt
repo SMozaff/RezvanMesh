@@ -54,11 +54,14 @@ fun SettingsScreen(
     var archivePassword by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var pendingPassword by remember { mutableStateOf<CharArray?>(null) }
+    var pendingExportIdentity by remember { mutableStateOf(false) }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val password = pendingPassword
         pendingPassword = null
-        if (uri != null && password != null) viewModel.historyArchive(uri, password, false)
-        else password?.fill('\u0000')
+        if (uri != null && password != null) {
+            if (pendingExportIdentity) viewModel.exportIdentity(uri, password) else viewModel.historyArchive(uri, password, false)
+        } else password?.fill('\u0000')
+        pendingExportIdentity = false
     }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val password = pendingPassword
@@ -76,10 +79,10 @@ fun SettingsScreen(
                 archivePassword = ""
                 confirmPassword = ""
             },
-            title = { Text(if (archiveMode == 1) "Export encrypted history" else "Restore encrypted history") },
+            title = { Text(when (archiveMode) { 3 -> "Export encrypted identity"; 1 -> "Export encrypted history"; else -> "Restore encrypted history" }) },
             text = {
                 Column {
-                    Text("Direct text history and receipt records only. Restore requires the same mesh identity. Keys, live sessions and automatic retransmission are excluded.")
+                    Text(if (archiveMode == 3) "This file contains your encrypted identity seed. Anyone with the file and password can impersonate you. Restore on a fresh installation only; do not use the identity on both devices." else "Direct text history and receipt records only. Restore requires the same mesh identity. Keys, live sessions and automatic retransmission are excluded.")
                     OutlinedTextField(
                         value = archivePassword,
                         onValueChange = { archivePassword = it.take(256) },
@@ -87,7 +90,7 @@ fun SettingsScreen(
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true
                     )
-                    if (archiveMode == 1) {
+                    if (archiveMode != 2) {
                         OutlinedTextField(
                             value = confirmPassword,
                             onValueChange = { confirmPassword = it.take(256) },
@@ -108,8 +111,10 @@ fun SettingsScreen(
                         archivePassword = ""
                         confirmPassword = ""
                         archiveMode = 0
-                        if (mode == 1) exportLauncher.launch("rezvan-history.rzh")
-                        else importLauncher.launch(arrayOf("*/*"))
+                        if (mode != 2) {
+                            pendingExportIdentity = mode == 3
+                            exportLauncher.launch(if (mode == 3) "rezvan-identity.rzi" else "rezvan-history.rzh")
+                        } else importLauncher.launch(arrayOf("*/*"))
                     }
                 ) { Text("Continue") }
             },
@@ -153,6 +158,9 @@ fun SettingsScreen(
                     subtitle = uiState.nodeId,
                     tint = MeshGreen
                 )
+                SettingsItem(icon = Icons.Default.Storage, title = "Export encrypted identity",
+                    subtitle = "Recover on a fresh installation using a password",
+                    onClick = { if (!uiState.archiveBusy) archiveMode = 3 })
             }
 
             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
