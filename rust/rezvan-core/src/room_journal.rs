@@ -56,7 +56,9 @@ impl RoomEvent {
 pub fn admit(events: &mut Vec<RoomEvent>, event: RoomEvent) -> bool {
     if events.len() >= MAX_EVENTS
         || !event.valid()
-        || events.iter().any(|old| old.same_key(event.ack, event.peer, event.id))
+        || events
+            .iter()
+            .any(|old| old.same_key(event.ack, event.peer, event.id))
     {
         return false;
     }

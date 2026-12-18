@@ -209,7 +209,10 @@ impl MeshEngine {
         if self.room_events.len() >= room_journal::MAX_EVENTS
             && header.as_ref().is_some_and(|h| {
                 h.destination == self.node_id
-                    && matches!(h.packet_type, 0x02 | 0x09 | PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK)
+                    && matches!(
+                        h.packet_type,
+                        0x02 | 0x09 | PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK
+                    )
             })
         {
             return Vec::new();
@@ -218,34 +221,48 @@ impl MeshEngine {
         // Only a successfully decrypted/bound endpoint event below can
         // carry a terminal custody proof. The receive path already verified
         // both signatures and the wrapper's next-hop binding.
-        let custody = header.filter(|h| h.packet_type == 0x09).map(|h| CustodyAttempt {
-            next_hop: h.originator,
-            wrapper_hash: relay_queue::wrapper_hash(raw_packet),
-        });
+        let custody = header
+            .filter(|h| h.packet_type == 0x09)
+            .map(|h| CustodyAttempt {
+                next_hop: h.originator,
+                wrapper_hash: relay_queue::wrapper_hash(raw_packet),
+            });
         let mut outgoing = Vec::new();
         let mut journaled = false;
         if let Some(msg) = message {
             if let Some(id) = msg.protocol_message_id {
-                journaled |= room_journal::admit(&mut self.room_events, RoomEvent {
-                    ack: false,
-                    peer: msg.sender_id,
-                    id,
-                    message: msg.serialize(),
-                    custody: custody.clone(),
-                });
+                journaled |= room_journal::admit(
+                    &mut self.room_events,
+                    RoomEvent {
+                        ack: false,
+                        peer: msg.sender_id,
+                        id,
+                        message: msg.serialize(),
+                        custody: custody.clone(),
+                    },
+                );
             } else {
-                outgoing.push(Action::NotifyUi { decrypted_message: msg });
+                outgoing.push(Action::NotifyUi {
+                    decrypted_message: msg,
+                });
             }
         }
         for action in actions {
-            if let Action::MessageAcknowledged { message_id, ack_sender } = action {
-                journaled |= room_journal::admit(&mut self.room_events, RoomEvent {
-                    ack: true,
-                    peer: ack_sender,
-                    id: message_id,
-                    message: Vec::new(),
-                    custody: custody.clone(),
-                });
+            if let Action::MessageAcknowledged {
+                message_id,
+                ack_sender,
+            } = action
+            {
+                journaled |= room_journal::admit(
+                    &mut self.room_events,
+                    RoomEvent {
+                        ack: true,
+                        peer: ack_sender,
+                        id: message_id,
+                        message: Vec::new(),
+                        custody: custody.clone(),
+                    },
+                );
             } else {
                 outgoing.push(action);
             }
@@ -281,7 +298,11 @@ impl MeshEngine {
         id: MessageId,
         accepted: bool,
     ) -> Vec<Action> {
-        let Some(index) = self.room_events.iter().position(|event| event.same_key(ack, peer, id)) else {
+        let Some(index) = self
+            .room_events
+            .iter()
+            .position(|event| event.same_key(ack, peer, id))
+        else {
             return Vec::new();
         };
         let event = self.room_events.remove(index);
@@ -591,7 +612,8 @@ impl MeshEngine {
             let before = self.relay_queue.len();
             self.relay_queue.retain(|entry| {
                 !entry.expected_custody.as_ref().is_some_and(|attempt| {
-                    attempt.next_hop == header.originator && attempt.wrapper_hash.as_slice() == digest
+                    attempt.next_hop == header.originator
+                        && attempt.wrapper_hash.as_slice() == digest
                 })
             });
             if self.relay_queue.len() != before {
@@ -632,7 +654,11 @@ impl MeshEngine {
                 inner,
                 rssi,
                 timestamp,
-                Some((header.ttl, header.originator, relay_queue::wrapper_hash(raw_packet))),
+                Some((
+                    header.ttl,
+                    header.originator,
+                    relay_queue::wrapper_hash(raw_packet),
+                )),
             );
         }
         if header.packet_type == 0x05 {
@@ -2477,12 +2503,17 @@ mod tests {
             panic!("expected relay");
         };
         let incoming = carol.process_incoming_durable(wire, -60, 0);
-        assert!(incoming.iter().all(|a| !matches!(a, Action::SendBlePacket { .. } | Action::NotifyUi { .. })));
+        assert!(incoming
+            .iter()
+            .all(|a| !matches!(a, Action::SendBlePacket { .. } | Action::NotifyUi { .. })));
         assert_eq!(bob.relay_queue.len(), 1);
         let state = carol.export_state().unwrap();
         let mut restored = make_engine(3);
         restored.import_state(state).unwrap();
-        assert!(matches!(restored.peek_room_event().as_slice(), [Action::NotifyUi { .. }]));
+        assert!(matches!(
+            restored.peek_room_event().as_slice(),
+            [Action::NotifyUi { .. }]
+        ));
         let custody = restored.confirm_room_event(false, alice.node_id, [9; 16], true);
         let Action::SendBlePacket { data: proof, .. } = &custody[0] else {
             panic!("expected terminal custody");
@@ -2490,7 +2521,10 @@ mod tests {
         // A different peer signing the same digest cannot evict this entry.
         let digest = relay_queue::wrapper_hash(wire);
         let wrong = alice.build_custody_ack(bob.node_id, &digest);
-        let Action::SendBlePacket { data: wrong_proof, .. } = wrong else {
+        let Action::SendBlePacket {
+            data: wrong_proof, ..
+        } = wrong
+        else {
             panic!("expected custody");
         };
         bob.process_incoming(&wrong_proof, -60, 0);
