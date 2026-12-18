@@ -600,6 +600,25 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeGetNodeId(
     vec_to_jbytearray(&mut env, &node_id).unwrap_or(std::ptr::null_mut())
 }
 
+/// Derive only the canonical public identity from the seed. History
+/// recovery must not initialize a fresh ratchet when native state is blocked.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeIdentityNodeId(
+    mut env: JNIEnv,
+    _class: JClass,
+    seed: JByteArray,
+) -> jbyteArray {
+    let Ok(seed) = jbytearray_to_array::<32>(&mut env, &seed) else {
+        return std::ptr::null_mut();
+    };
+    let identity = rezvan_crypto::CryptoProvider::generate_identity(
+        &rezvan_crypto::SodiumCryptoProvider,
+        &seed,
+    );
+    let node_id = rezvan_common::compute_node_id(&identity.public_ed25519);
+    vec_to_jbytearray(&mut env, &node_id).unwrap_or(std::ptr::null_mut())
+}
+
 /// Diagnostics-only: dump the routing table so the app can show it in the
 /// Diagnostics screen. See MeshEngine::routing_snapshot for wire format.
 /// Previously there was no way to inspect routing state outside unit tests.

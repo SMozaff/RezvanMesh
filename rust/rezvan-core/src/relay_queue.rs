@@ -133,7 +133,10 @@ pub struct CustodyReceipt {
 impl CustodyReceipt {
     pub fn new(packet: &[u8], previous_hop: NodeId, budget: u8, now: u64) -> Self {
         Self {
-            original_hash: rezvan_crypto::sha256_parts(&[b"rezvanmesh/custody-original/v1", packet]),
+            original_hash: rezvan_crypto::sha256_parts(&[
+                b"rezvanmesh/custody-original/v1",
+                packet,
+            ]),
             previous_hop,
             budget,
             recorded_at: now,

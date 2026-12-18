@@ -25,19 +25,24 @@ object IdentityBackupHelper {
 
     /** @throws IdentityStorageException if Keystore-backed secure storage is unavailable. */
     fun saveSeed(context: Context, seed: ByteArray) {
+        require(seed.size == 32)
         val prefs = getPrefs(context)
-        prefs.edit().putString(KEY_SEED, Base64.encodeToString(seed, Base64.NO_WRAP)).commit()
+        if (!prefs.edit().putString(KEY_SEED, Base64.encodeToString(seed, Base64.NO_WRAP)).commit()) {
+            throw IdentityStorageException("Could not durably store identity seed")
+        }
     }
 
     /** @throws IdentityStorageException if Keystore-backed secure storage is unavailable. */
     fun loadSeed(context: Context): ByteArray? {
         val prefs = getPrefs(context)
         val encoded = prefs.getString(KEY_SEED, null) ?: return null
-        return try {
+        val seed = try {
             Base64.decode(encoded, Base64.NO_WRAP)
         } catch (e: Exception) {
-            null
+            throw IdentityStorageException("Stored identity seed is unreadable; original files preserved.", e)
         }
+        if (seed.size != 32) throw IdentityStorageException("Stored identity seed has invalid length.")
+        return seed
     }
 
     /** @throws IdentityStorageException if Keystore-backed secure storage is unavailable. */
