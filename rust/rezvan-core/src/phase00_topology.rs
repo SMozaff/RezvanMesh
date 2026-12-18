@@ -334,7 +334,9 @@ fn phase06_sync_epochs_transfer_and_retire() {
     assert!(line.engines[0].managed_channels[0]
         .acknowledged
         .contains(&member));
-    assert!(line.engines[0].managed_channel_control(8, &target).is_some());
+    assert!(line.engines[0]
+        .managed_channel_control(8, &target)
+        .is_some());
     let actions = line.engines[0].drain_channel_sync();
     line.deliver(0, actions, 70_001_000);
     assert_eq!(line.engines[2].managed_channels[0].meta.owner, member);
