@@ -126,7 +126,8 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
                     senderHex
                 }
                 messageRepo.insertReceivedMessage(
-                    messageId = UUID.randomUUID().toString(),
+                    messageId = if (messageType == 3) UUID.nameUUIDFromBytes(msg.senderId + msg.conversationId).toString()
+                        else UUID.randomUUID().toString(),
                     conversationId = conversationId,
                     senderId = senderHex,
                     timestamp = timestamp,
