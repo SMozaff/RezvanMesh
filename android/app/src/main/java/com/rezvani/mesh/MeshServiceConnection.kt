@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.ServiceConnection
 import android.os.IBinder
 import com.rezvani.mesh.data.DbKeyProvider
+import com.rezvani.mesh.data.repositories.DirectMedia
 import com.rezvani.mesh.data.repositories.MessageRepository
 import com.rezvani.mesh.data.repositories.ProtocolMessageId
 import com.rezvani.mesh.radio.RezvanRadioService
@@ -102,6 +103,7 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
             val timestamp = if (msg.timestamp > 0) msg.timestamp else System.currentTimeMillis()
             val protocolIdBytes = msg.protocolMessageId
             val protocolId = protocolIdBytes?.let(ProtocolMessageId::fromBytes)
+            if (DirectMedia.isMedia(messageType)) return null // Media is accepted only via the durable journal.
             if (messageType == 0 && protocolId != null && protocolIdBytes != null) {
                 // Gate 1 timestamps and payloads must be stable across retries.
                 if (msg.timestamp <= 0 || msg.senderId.size != 8) return null
@@ -164,11 +166,16 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
             remember(msg)
             return ReceiptAcknowledgementRequest(msg.senderId.copyOf(), msg.conversationId.copyOf(), emergency = true)
         }
-        if (msg.messageType.toInt() != 0) return null
+        val kind = msg.messageType.toInt()
         val sender = msg.senderId.joinToString("") { "%02x".format(it) }
-        val body = String(msg.content, Charsets.UTF_8)
-        if (!body.toByteArray(Charsets.UTF_8).contentEquals(msg.content)) return null
-        val stored = messageRepo.storeReceivedDirectMessage(sender, protocolId, msg.timestamp, body)
+        val body = if (DirectMedia.isMedia(kind)) {
+            DirectMedia.toStored(kind, msg.content) ?: return null
+        } else {
+            if (kind != DirectMedia.TEXT) return null
+            String(msg.content, Charsets.UTF_8).takeIf { it.toByteArray(Charsets.UTF_8).contentEquals(msg.content) }
+                ?: return null
+        }
+        val stored = messageRepo.storeReceivedDirectMessage(sender, protocolId, msg.timestamp, body, kind)
         if (stored.inserted) remember(msg)
         return if (stored.acknowledge) ReceiptAcknowledgementRequest(msg.senderId.copyOf(), id.copyOf()) else null
     }

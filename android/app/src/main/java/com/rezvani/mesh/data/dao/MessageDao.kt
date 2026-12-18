@@ -89,7 +89,7 @@ interface MessageDao {
 
     @Query("""
         SELECT * FROM messages WHERE deliveryManaged = 1 AND isOutgoing = 1
-        AND senderId = :owner AND type = 0 AND status IN (0, 1)
+        AND senderId = :owner AND type IN (0, 8, 9) AND status IN (0, 1)
         AND remoteReceivedAtMs IS NULL AND nextAttemptAtMs <= :now
         ORDER BY nextAttemptAtMs ASC, timestamp ASC, id ASC LIMIT :limit
     """)
@@ -112,7 +112,7 @@ interface MessageDao {
 
     @Query("""
         UPDATE messages SET senderId = :owner, deliveryManaged = 1, deliveryAttempts = 0,
-        nextAttemptAtMs = 0, retryStartedAtMs = :now, status = 0 WHERE id = :id AND isOutgoing = 1 AND type = 0
+        nextAttemptAtMs = 0, retryStartedAtMs = :now, status = 0 WHERE id = :id AND isOutgoing = 1 AND type IN (0, 8, 9)
         AND status IN (4, 6) AND remoteReceivedAtMs IS NULL AND protocolMessageId IS NOT NULL
         AND recipientNodeId IS NOT NULL AND (senderId = :owner OR senderId = '')
     """)
@@ -206,12 +206,18 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE timestamp < :olderThan AND NOT (deliveryManaged = 1 AND isOutgoing = 1 AND status IN (0, 1))")
     suspend fun deleteMessagesOlderThan(olderThan: Long): Int
 
+    @Query("SELECT COUNT(*) FROM messages WHERE type IN (8, 9)")
+    suspend fun mediaCount(): Int
+
+    @Query("SELECT COUNT(*) FROM messages WHERE type IN (8, 9) AND conversationId = :peer")
+    suspend fun mediaCountForPeer(peer: String): Int
+
     @Query("SELECT COUNT(*) FROM messages")
     suspend fun getTotalMessageCount(): Int
 
     @Query("""
         SELECT SUM(LENGTH(content)) FROM messages 
-        WHERE type = 0 OR type = 1
+        WHERE type IN (0, 1, 8, 9)
     """)
     suspend fun getTotalTextStorageUsed(): Long
 }

@@ -400,6 +400,18 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendMessageV1(
     message_kind: jint,
     body: JByteArray,
 ) -> jbyteArray {
+    let Ok(message_kind) = u8::try_from(message_kind) else {
+        return std::ptr::null_mut();
+    };
+    if !matches!(
+        message_kind,
+        rezvan_common::DIRECT_KIND_TEXT
+            | rezvan_common::DIRECT_KIND_VOICE
+            | rezvan_common::DIRECT_KIND_ATTACHMENT
+    ) || created_at_ms <= 0
+    {
+        return std::ptr::null_mut();
+    }
     let recipient = match jbytearray_to_array::<8>(&mut env, &recipient_id) {
         Ok(value) => value,
         Err(error) => {
@@ -414,6 +426,12 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendMessageV1(
             return std::ptr::null_mut();
         }
     };
+    if !env
+        .get_array_length(&body)
+        .is_ok_and(|len| len > 0 && len as usize <= rezvan_common::MAX_DIRECT_BODY)
+    {
+        return std::ptr::null_mut();
+    }
     let body = match jbytearray_to_vec(&mut env, &body) {
         Ok(value) => value,
         Err(error) => {
@@ -426,7 +444,7 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendMessageV1(
             &recipient,
             message_id,
             created_at_ms.max(0) as u64,
-            message_kind as u8,
+            message_kind,
             &body,
         )
     }) {
@@ -470,6 +488,18 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendReliableMessage(
     message_kind: jint,
     body: JByteArray,
 ) -> jbyteArray {
+    let Ok(message_kind) = u8::try_from(message_kind) else {
+        return std::ptr::null_mut();
+    };
+    if !matches!(
+        message_kind,
+        rezvan_common::DIRECT_KIND_TEXT
+            | rezvan_common::DIRECT_KIND_VOICE
+            | rezvan_common::DIRECT_KIND_ATTACHMENT
+    ) || created_at_ms <= 0
+    {
+        return std::ptr::null_mut();
+    }
     let recipient = match jbytearray_to_array::<8>(&mut env, &recipient_id) {
         Ok(value) => value,
         Err(error) => {
@@ -484,6 +514,12 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendReliableMessage(
             return std::ptr::null_mut();
         }
     };
+    if !env
+        .get_array_length(&body)
+        .is_ok_and(|len| len > 0 && len as usize <= rezvan_common::MAX_DIRECT_BODY)
+    {
+        return std::ptr::null_mut();
+    }
     let body = match jbytearray_to_vec(&mut env, &body) {
         Ok(value) => value,
         Err(error) => {
@@ -496,7 +532,7 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendReliableMessage(
             &recipient,
             message_id,
             created_at_ms.max(0) as u64,
-            message_kind as u8,
+            message_kind,
             &body,
         )
     }) {

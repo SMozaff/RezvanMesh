@@ -60,7 +60,7 @@ class ChatsViewModel(application: Application) : AndroidViewModel(application) {
                     ConversationItem(
                         conversationId = convId,
                         contactName = displayName,
-                        lastMessage = lastMsg?.content ?: "",
+                        lastMessage = lastMsg?.let { if (com.rezvani.mesh.data.repositories.DirectMedia.isMedia(it.type)) com.rezvani.mesh.data.repositories.DirectMedia.label(it.type, it.content) else it.content }.orEmpty(),
                         lastMessageTime = lastMsg?.timestamp ?: System.currentTimeMillis(),
                         unreadCount = unread,
                         status = when (lastMsg?.status) {
