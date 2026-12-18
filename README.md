@@ -142,15 +142,15 @@ These items are deliberately not presented as finished features.
 | Two-device physical GATT delivery | Implemented in software; hardware validation pending |
 | 3+ device physical mesh stability | Routing implemented; hardware validation pending |
 | Emergency physical propagation | Protocol implemented; hardware validation pending |
-| Voice transmission | Disabled |
-| Voice receiver/playback | Not release-ready |
+| Voice transmission | Authenticated direct voice, hardware qualification pending |
+| Voice receiver/playback | Implemented for direct chat; hardware qualification pending |
 | Wi-Fi Direct independent mesh relay | Not complete |
-| Identity backup/recovery | Not implemented |
+| Identity backup/recovery | Password-encrypted identity seed export and restore |
 | OEM-specific background reliability | Not comprehensively tested |
 | Long-running RF soak test | Not performed |
 | Production release signing pipeline | Not part of the standard CI build |
 
-Voice is intentionally blocked in the radio service until the authenticated receive/send path, replay handling, persistence/playback policy, and physical validation are complete.
+Direct voice uses authenticated multipart delivery and verified playback. Push-to-talk and emergency voice broadcast remain disabled; physical-device qualification is pending.
 
 ---
 
@@ -749,11 +749,11 @@ BLE frequency hopping and adaptive scanning can improve resilience but cannot gu
 
 ### Identity recovery
 
-There is currently no identity backup/recovery mechanism.
+Password-encrypted identity seed export and first-run recovery are implemented. They do not restore session or ratchet state. Encrypted logical history export is separate.
 
 ### Voice
 
-Voice is intentionally disabled pending completion of the authenticated end-to-end transport and receiver path.
+Direct chat supports explicit AAC/MP4 recording and playback; device interoperability remains unqualified.
 
 ### Wi-Fi Direct
 
@@ -783,10 +783,10 @@ Encryption protects message content but does not automatically hide radio metada
 ### Next feature phase
 
 - [ ] Authenticated message delivery acknowledgements
-- [ ] Identity backup/recovery
+- [x] Identity backup/recovery (seed only)
 - [ ] Complete Wi-Fi Direct mesh relay
-- [ ] Complete authenticated voice transport
-- [ ] Voice receiver/playback
+- [x] Authenticated direct voice transport (physical qualification pending)
+- [x] Direct voice receiver/playback (physical qualification pending)
 - [ ] File transfer
 - [ ] Broader device compatibility matrix
 

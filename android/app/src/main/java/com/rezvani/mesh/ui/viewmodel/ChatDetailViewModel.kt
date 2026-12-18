@@ -154,6 +154,12 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /** Explicit export only; no supplied path or file type is trusted. */
+    suspend fun imageThumbnail(message: MessageEntity): android.graphics.Bitmap = withContext(Dispatchers.IO) {
+        require(message.type == MultipartTransfer.MANIFEST &&
+            MultipartTransfer.manifestFromStored(message.content)?.mediaKind == MultipartTransfer.IMAGE)
+        ImagePreparation.thumbnail(messageRepo.completedMultipart(message))
+    }
+
     fun saveMedia(message: MessageEntity, uri: Uri) {
         viewModelScope.launch {
             try {

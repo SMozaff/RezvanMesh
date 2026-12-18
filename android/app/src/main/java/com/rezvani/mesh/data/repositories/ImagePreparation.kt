@@ -12,6 +12,31 @@ object ImagePreparation {
     private const val DECODE_EDGE = 1600
     private const val MAX_SOURCE_BYTES = 8 * 1024 * 1024
 
+    /** Decode a thumbnail only from an integrity-verified compressed JPEG. */
+    fun thumbnail(bytes: ByteArray): Bitmap {
+        require(bytes.size in 3..MultipartTransfer.MAX_BYTES)
+        require(bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte()) { "Not a JPEG image" }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        require(bounds.outMimeType == "image/jpeg" &&
+            bounds.outWidth in 1..DECODE_EDGE * 2 && bounds.outHeight in 1..DECODE_EDGE * 2) {
+            "Unsupported thumbnail dimensions"
+        }
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 256) sample *= 2
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            ?: error("Cannot decode thumbnail")
+        if (bitmap.width !in 1..512 || bitmap.height !in 1..512) {
+            bitmap.recycle()
+            error("Thumbnail exceeds decode bounds")
+        }
+        return bitmap
+    }
+
     fun compress(resolver: ContentResolver, uri: Uri): ByteArray {
         // Read once to avoid a document provider changing the input between
         // the bounds probe and actual decode.
