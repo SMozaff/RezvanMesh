@@ -210,6 +210,14 @@ class RezvanRadioService : Service() {
     private suspend fun initMeshEngine(seed: ByteArray) {
         if (enginePtr != 0L) return
         try {
+            val guard = getSharedPreferences("rezvan_delivery_guard", Context.MODE_PRIVATE)
+            val statePath = java.io.File(filesDir, "mesh_engine_state.bin")
+            if (!statePath.isFile &&
+                (guard.getBoolean("native_state_initialized", false) ||
+                    withContext(Dispatchers.IO) { deliveryRepo.hasReliableHistory() })) {
+                DiagLogger.err("SERVICE", "Native state is missing after initialization; recovery required")
+                return
+            }
             val initializedPtr = com.rezvani.mesh.MeshCore.tryNativeInit(seed, filesDir.absolutePath)
             if (initializedPtr == null || initializedPtr == 0L) {
                 DiagLogger.err(
@@ -217,6 +225,24 @@ class RezvanRadioService : Service() {
                     "Mesh engine unavailable: native JNI symbols are missing or the library failed to load"
                 )
                 MeshServiceConnection.meshCorePtr.value = 0L
+                return
+            }
+            // No packet processing or UI handle publication until the initial
+            // authenticated state is durable and its existence is recorded.
+            val committed = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        com.rezvani.mesh.MeshCore.nativeSaveState(initializedPtr, filesDir.absolutePath, seed) &&
+                            guard.edit().putBoolean("native_state_initialized", true).commit()
+                    }.getOrDefault(false)
+                }
+            } catch (e: CancellationException) {
+                com.rezvani.mesh.MeshCore.nativeDestroy(initializedPtr)
+                throw e
+            }
+            if (!committed || isDestroyed.get()) {
+                com.rezvani.mesh.MeshCore.nativeDestroy(initializedPtr)
+                DiagLogger.err("SERVICE", "Native state initialization checkpoint failed")
                 return
             }
             enginePtr = initializedPtr

@@ -4,6 +4,9 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import android.net.Uri
+import com.rezvani.mesh.data.repositories.HistoryArchive
+import kotlinx.coroutines.CancellationException
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rezvani.mesh.BuildConfig
@@ -108,7 +111,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 }.getOrDefault(0L)
                 dbBytes + cacheBytes
             }
-            _uiState.value = _uiState.value.copy(storageUsed = formatBytes(bytes))
+            val receipts = withContext(Dispatchers.IO) { runCatching { messageRepo.receiptLedgerUsage() }.getOrNull() }
+            _uiState.value = _uiState.value.copy(storageUsed = formatBytes(bytes), receiptUsage = receipts)
         }
     }
 
@@ -117,6 +121,44 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         bytes >= 1L shl 20 -> String.format("%.1f MB", bytes / (1L shl 20).toDouble())
         bytes >= 1L shl 10 -> String.format("%.1f KB", bytes / (1L shl 10).toDouble())
         else -> "$bytes B"
+    }
+
+    fun historyArchive(uri: Uri, password: CharArray, restore: Boolean) {
+        if (_uiState.value.archiveBusy) {
+            password.fill('\u0000')
+            return
+        }
+        _uiState.value = _uiState.value.copy(archiveBusy = true, archiveStatus = null)
+        viewModelScope.launch {
+            try {
+                val status = withContext(Dispatchers.IO) {
+                    val owner = MeshServiceConnection.ownNodeId.value?.joinToString("") { "%02x".format(it) }
+                        ?: error("Start the mesh service to establish your identity")
+                    if (restore) {
+                        val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open archive")
+                        val snapshot = input.use { HistoryArchive.read(it, password) }
+                        val count = messageRepo.restoreHistory(snapshot, owner)
+                        "History restored: $count new rows. Existing records unchanged."
+                    } else {
+                        val snapshot = messageRepo.snapshotHistory(owner)
+                        val output = context.contentResolver.openOutputStream(uri, "w") ?: error("Cannot open archive destination")
+                        output.use { HistoryArchive.write(snapshot, password, it) }
+                        "Encrypted history archive saved."
+                    }
+                }
+                _uiState.value = _uiState.value.copy(archiveStatus = status)
+                refreshStorageUsed()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.value = _uiState.value.copy(archiveStatus =
+                    if (restore) "Restore rejected: wrong password, identity, capacity, conflict or invalid archive. Existing history is unchanged."
+                    else "Export failed: history may exceed capacity or contain unsupported records. Discard any partial archive.")
+            } finally {
+                password.fill('\u0000')
+                _uiState.value = _uiState.value.copy(archiveBusy = false)
+            }
+        }
     }
 
     fun toggleDarkMode() {
@@ -166,6 +208,9 @@ data class SettingsUiState(
     val powerOverride: PowerState? = null,
     val autoPowerState: PowerState = PowerState.BALANCED,
     val storageUsed: String = "Calculating...",
+    val receiptUsage: Int? = null,
+    val archiveBusy: Boolean = false,
+    val archiveStatus: String? = null,
     val versionName: String = "",
     val versionCode: Int = 0,
     val buildVariant: String = ""

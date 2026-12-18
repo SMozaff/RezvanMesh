@@ -1,7 +1,7 @@
 //! Durable handoff of authenticated reliable-message events to Room.
 //! Entries are not removed until Android confirms the database transaction.
 use crate::action::Action;
-use crate::relay_queue::CustodyAttempt;
+use crate::relay_queue::{CustodyAttempt, CustodyReceipt};
 use rezvan_common::{DecryptedMessage, MessageId, NodeId};
 
 pub const MAX_EVENTS: usize = 128;
@@ -14,6 +14,8 @@ pub struct RoomEvent {
     pub id: MessageId,
     pub message: Vec<u8>,
     pub custody: Option<CustodyAttempt>,
+    #[serde(default)]
+    pub custody_receipt: Option<CustodyReceipt>,
 }
 
 impl RoomEvent {

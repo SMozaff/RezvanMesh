@@ -189,6 +189,87 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         InboundDirectMessageResult(true, message.id, true)
     }
 
+    suspend fun hasReliableHistory(): Boolean = messageDao.hasReliableHistory()
+
+    suspend fun receiptLedgerUsage(): Int = messageDao.receiptCount()
+
+    internal suspend fun snapshotHistory(owner: String): HistorySnapshot = database.withTransaction {
+        require(isNodeId(owner))
+        val receipts = messageDao.backupReceipts(MAX_RECEIPTS + 1)
+        val messages = messageDao.backupDirectHistory(owner, HistoryArchive.MAX_MESSAGES + 1)
+        check(receipts.size <= MAX_RECEIPTS && messages.size <= HistoryArchive.MAX_MESSAGES) {
+            "History exceeds the supported archive capacity"
+        }
+        HistorySnapshot(owner, receipts, messages)
+    }
+
+    /** Additive restore only. Existing rows/tombstones always win; no restored
+     * outgoing history can trigger a new send or assert remote receipt. */
+    internal suspend fun restoreHistory(snapshot: HistorySnapshot, owner: String): Int = database.withTransaction {
+        require(snapshot.owner == owner && isNodeId(owner)) { "Restore requires the original mesh identity" }
+        HistoryArchive.validate(snapshot)
+        val local = messageDao.backupReceipts(MAX_RECEIPTS + 1)
+        check(local.size <= MAX_RECEIPTS) { "Local receipt ledger exceeds capacity" }
+        val byKey = local.associateBy { it.senderId to it.protocolMessageId }
+        val added = snapshot.receipts.filter { (it.senderId to it.protocolMessageId) !in byKey }
+        check(local.size + added.size <= MAX_RECEIPTS) { "Receipt ledger capacity exceeded" }
+        val senderCounts = local.groupingBy { it.senderId }.eachCount()
+        added.groupingBy { it.senderId }.eachCount().forEach { (sender, count) ->
+            check((senderCounts[sender] ?: 0) + count <= MAX_RECEIPTS_PER_SENDER) {
+                "Sender receipt capacity exceeded"
+            }
+        }
+        val archivedMessages = snapshot.messages.filterNot { it.isOutgoing }
+            .associateBy { it.senderId to it.protocolMessageId }
+        var inserted = 0
+        for (receipt in snapshot.receipts) {
+            val key = receipt.senderId to receipt.protocolMessageId
+            val existingReceipt = byKey[key]
+            if (existingReceipt != null) {
+                check(existingReceipt.createdAtMs == receipt.createdAtMs &&
+                    (existingReceipt.bodyHash == receipt.bodyHash || receipt.bodyHash == null)) {
+                    "Conflicting receipt history"
+                }
+                // Respect local deletion: do not recreate a row for an existing tombstone.
+                continue
+            }
+            val archived = archivedMessages[key]
+            val visible = messageDao.findBySenderAndProtocolMessageId(receipt.senderId, receipt.protocolMessageId)
+            val rowId = if (visible != null) {
+                check(!visible.isOutgoing && visible.timestamp == receipt.createdAtMs &&
+                    (receipt.bodyHash == HistoryArchive.digest(visible.content) ||
+                        (receipt.bodyHash == null && archived?.content == visible.content))) {
+                    "Conflicting visible message"
+                }
+                visible.id
+            } else {
+                val id = UUID.randomUUID().toString()
+                if (archived != null) {
+                    messageDao.insert(archived.copy(id = id, status = MessageStatus.REMOTE_RECEIVED))
+                    inserted++
+                }
+                id
+            }
+            messageDao.insertReceipt(receipt.copy(localMessageId = rowId))
+        }
+        for (message in snapshot.messages.filter { it.isOutgoing }) {
+            val existing = messageDao.findBySenderAndProtocolMessageId(owner, message.protocolMessageId!!)
+            if (existing != null) {
+                check(existing.isOutgoing && existing.content == message.content &&
+                    existing.timestamp == message.timestamp && existing.recipientNodeId == message.recipientNodeId) {
+                    "Conflicting outgoing history"
+                }
+                continue
+            }
+            messageDao.insert(message.copy(id = UUID.randomUUID().toString(),
+                status = MessageStatus.CANCELLED, deliveryManaged = false,
+                remoteReceivedAtMs = null, remoteAckSenderId = null, deliveryAttempts = 0,
+                nextAttemptAtMs = 0, retryStartedAtMs = 0))
+            inserted++
+        }
+        inserted
+    }
+
     suspend fun insertVoiceMessage(
         conversationId: String,
         filePath: String,
