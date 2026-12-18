@@ -66,24 +66,8 @@ pub struct RoutingTable {
     /// audit finding #9: this function existed but was never called and had
     /// no data to purge with).
     current_tick: u64,
-    /// Set of (originator, sequence) pairs this node has already relayed or
-    /// re-flooded, used by `seen_and_record` to prevent relay loops for
-    /// 0x02/0x03/0x06 packets (see `MeshEngine::process_incoming`'s relay
-    /// section). Deliberately separate from `last_beacon_seq`/`last_packet_seq`:
-    /// those fields gate REPLAY (a sequence must be strictly greater than the
-    /// last one seen from that originator, for beacons/OGMs which are periodic
-    /// and monotonically increasing), whereas relay dedup needs to catch an
-    /// EXACT (originator, sequence) pair seen before regardless of
-    /// ordering -- a flooded broadcast can legitimately arrive out of order
-    /// from multiple neighbours, and rejecting anything "not strictly
-    /// newer" would incorrectly drop a legitimate second copy of the same
-    /// broadcast arriving via a different, slower path before drop-worthy
-    /// duplication has even been established.
-    ///
-    /// Bounded the same way as `last_beacon_seq`/`replay_last_seen_tick`: per
-    /// originator, evicted via `relayed_seen_last_tick` after
-    /// `REPLAY_RETENTION_MULTIPLIER * max_age_ticks` of silence from that
-    /// originator, so this doesn't grow unboundedly over a long session.
+    /// Bounded sliding windows for signature-verified relay packets only.
+    /// The persisted representation remains a list of sequence numbers.
     relayed_seen: HashMap<NodeId, HashSet<u32>>,
     /// Tick at which `relayed_seen` was last touched for a given
     /// originator; same eviction role as `replay_last_seen_tick`.
@@ -147,18 +131,46 @@ impl RoutingTable {
         self.replay_last_seen_tick.len()
     }
 
-    /// Records that `(originator, sequence)` has been seen for relay
-    /// purposes, returning `true` if it was ALREADY recorded (i.e. this is
-    /// a duplicate that should be dropped rather than relayed again) or
-    /// `false` if this is the first time (i.e. safe to relay/re-flood).
-    /// See the `relayed_seen` field docs for why this is intentionally
-    /// separate from the replay-rejection tracking used by
-    /// `process_beacon`/`process_ogm`.
+    /// Return true for a duplicate or an out-of-window signed packet.
+    /// Call only after verifying the origin signature. Serial arithmetic
+    /// permits wraparound provided consecutive observations differ by < 2^31.
     pub fn seen_and_record(&mut self, originator: NodeId, sequence: u32) -> bool {
+        const WINDOW: u32 = 128;
+        if !self.relayed_seen.contains_key(&originator)
+            && self.relayed_seen.len() >= MAX_TRACKED_ORIGINATORS
+        {
+            if let Some(oldest) = self
+                .relayed_seen_last_tick
+                .iter()
+                .min_by_key(|(_, tick)| **tick)
+                .map(|(node, _)| *node)
+            {
+                self.relayed_seen.remove(&oldest);
+                self.relayed_seen_last_tick.remove(&oldest);
+            }
+        }
+        let set = self.relayed_seen.entry(originator).or_default();
+        if let Some(highest) = set.iter().copied().reduce(|a, b| {
+            let delta = b.wrapping_sub(a);
+            if delta != 0 && delta < (1 << 31) {
+                b
+            } else {
+                a
+            }
+        }) {
+            let forward = sequence.wrapping_sub(highest);
+            if forward == 0 || forward >= (1 << 31) {
+                if highest.wrapping_sub(sequence) >= WINDOW || set.contains(&sequence) {
+                    return true;
+                }
+            } else {
+                set.retain(|seq| sequence.wrapping_sub(*seq) < WINDOW);
+            }
+        }
+        set.insert(sequence);
         self.relayed_seen_last_tick
             .insert(originator, self.current_tick);
-        let set = self.relayed_seen.entry(originator).or_default();
-        !set.insert(sequence)
+        false
     }
 
     // -----------------------------------------------------------------------
@@ -739,12 +751,28 @@ impl RoutingTable {
         self.last_packet_seq = state.last_packet_seq.into_iter().collect();
         self.replay_last_seen_tick = state.replay_last_seen_tick.into_iter().collect();
         self.current_tick = state.current_tick;
-        self.relayed_seen = state
-            .relayed_seen
-            .into_iter()
-            .map(|(node, seqs)| (node, seqs.into_iter().collect()))
-            .collect();
-        self.relayed_seen_last_tick = state.relayed_seen_last_tick.into_iter().collect();
+        self.relayed_seen.clear();
+        self.relayed_seen_last_tick.clear();
+        let ticks: HashMap<_, _> = state.relayed_seen_last_tick.into_iter().collect();
+        let mut windows = state.relayed_seen;
+        windows.sort_by_key(|(node, _)| std::cmp::Reverse(ticks.get(node).copied().unwrap_or(0)));
+        for (node, mut seqs) in windows.into_iter().take(MAX_TRACKED_ORIGINATORS) {
+            // Old snapshots predate the bounded window. Keep only the most
+            // recent serial range and never allocate an unbounded live set.
+            if let Some(highest) = seqs.iter().copied().reduce(|a, b| {
+                let delta = b.wrapping_sub(a);
+                if delta != 0 && delta < (1 << 31) {
+                    b
+                } else {
+                    a
+                }
+            }) {
+                seqs.retain(|seq| highest.wrapping_sub(*seq) < 128);
+                self.relayed_seen.insert(node, seqs.into_iter().collect());
+                self.relayed_seen_last_tick
+                    .insert(node, ticks.get(&node).copied().unwrap_or(0));
+            }
+        }
     }
 }
 
@@ -1245,5 +1273,40 @@ mod tests {
             table.get_best_route(&peer).is_some(),
             "refreshed route should survive"
         );
+    }
+}
+
+#[cfg(test)]
+mod phase03_replay_tests {
+    use super::*;
+
+    #[test]
+    fn signed_window_accepts_reordering_and_wrap_but_rejects_replays() {
+        let mut routes = RoutingTable::new([0; 8]);
+        let peer = [1; 8];
+        assert!(!routes.seen_and_record(peer, u32::MAX - 2));
+        assert!(!routes.seen_and_record(peer, 1));
+        assert!(!routes.seen_and_record(peer, u32::MAX));
+        assert!(routes.seen_and_record(peer, u32::MAX));
+        assert!(!routes.seen_and_record(peer, 200));
+        assert!(routes.seen_and_record(peer, 1));
+        assert!(routes.relayed_seen[&peer].len() <= 128);
+    }
+
+    #[test]
+    fn signed_window_bounds_originators_and_sequences() {
+        let mut routes = RoutingTable::new([0; 8]);
+        for n in 0..(MAX_TRACKED_ORIGINATORS + 20) {
+            let mut peer = [0; 8];
+            peer[..8].copy_from_slice(&(n as u64 + 1).to_be_bytes());
+            for sequence in 0..200 {
+                assert!(!routes.seen_and_record(peer, sequence));
+            }
+        }
+        assert!(routes.relayed_seen.len() <= MAX_TRACKED_ORIGINATORS);
+        assert!(routes
+            .relayed_seen
+            .values()
+            .all(|window| window.len() <= 128));
     }
 }

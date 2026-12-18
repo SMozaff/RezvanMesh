@@ -19,9 +19,10 @@ import androidx.core.content.ContextCompat
 import com.rezvani.mesh.BuildConfig
 import com.rezvani.mesh.MeshServiceConnection
 import com.rezvani.mesh.utils.DiagLogger
-import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
@@ -110,6 +111,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private var wifiP2pChannel: WifiP2pManager.Channel? = null
     private var wifiDirectReceiver: BroadcastReceiver? = null
 
+    private val wifiServerLock = Any()
+    private val wifiDestroyed = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private val wifiClients = ConcurrentHashMap<String, Socket>()
     private val serverThread = AtomicReference<Thread>()
@@ -191,7 +194,6 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         if (wifiP2pManager != null) {
             wifiP2pChannel = wifiP2pManager?.initialize(context, Looper.getMainLooper(), null)
             setupWifiDirectReceiver()
-            startWifiServer()
         }
         startHeartbeat()
         context.registerReceiver(btStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
@@ -815,13 +817,21 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     override fun sendWifiPacket(peerIpAddress: String, port: Int, data: ByteArray): Boolean {
         return try {
-            val sender = wifiSenders.getOrPut(peerIpAddress) { WifiPacketSender(peerIpAddress, port) }
+            val sender = synchronized(wifiSenders) {
+                if (wifiDestroyed.get()) return false
+                val existing = wifiSenders[peerIpAddress]
+                if (existing != null) existing
+                else {
+                    if (wifiSenders.size >= MAX_WIFI_CLIENTS) return false
+                    WifiPacketSender(peerIpAddress, port).also { wifiSenders[peerIpAddress] = it }
+                }
+            }
             // Callers (ActionDispatcher via RezvanRadioService.serviceScope) already
             // run on Dispatchers.IO, so we can call blocking I/O directly.
             // The WifiPacketSender handles its own locking and connection management.
             sender.send(data)
         } catch (e: Exception) {
-            DiagLogger.err("WIFI", "sendWifiPacket failed to $peerIpAddress:$port: ${e.message}", e)
+            DiagLogger.err("WIFI", "WiFi Direct send failed", e)
             false
         }
     }
@@ -867,31 +877,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                         }
                     }
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                        val channel = wifiP2pChannel ?: return
-                        if (!hasWifiDirectPermission()) return
-                        try {
-                            wifiP2pManager?.requestConnectionInfo(channel) { info ->
-                                if (info == null || !info.groupFormed) {
-                                    wifiGroupOwnerAddress = null
-                                    isWifiGroupOwner = false
-                                    return@requestConnectionInfo
-                                }
-                                isWifiGroupOwner = info.isGroupOwner
-                                wifiGroupOwnerAddress = info.groupOwnerAddress?.hostAddress
-                                DiagLogger.ble(
-                                    "WiFi Direct group formed",
-                                    "isGroupOwner" to isWifiGroupOwner.toString(),
-                                    "groupOwner" to (wifiGroupOwnerAddress ?: "unknown")
-                                )
-                                // The group owner runs the ServerSocket (started once,
-                                // in init{}, regardless of role -- harmless if unused
-                                // on the client side). Clients connect out to the GO's
-                                // address via WifiPacketSender, created lazily in
-                                // sendWifiPacket() the first time it's needed.
-                            }
-                        } catch (e: SecurityException) {
-                            DiagLogger.ble("requestConnectionInfo SecurityException: ${e.message}")
-                        }
+                        refreshWifiConnectionInfo()
                     }
                     WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                         val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
@@ -902,6 +888,33 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
         wifiDirectReceiver = receiver
         context.registerReceiver(receiver, filter)
+        refreshWifiConnectionInfo()
+    }
+
+    private fun refreshWifiConnectionInfo() {
+        val channel = wifiP2pChannel ?: return
+        if (!hasWifiDirectPermission() || wifiDestroyed.get()) return
+        try {
+            wifiP2pManager?.requestConnectionInfo(channel) { info ->
+                if (wifiDestroyed.get()) return@requestConnectionInfo
+                if (info == null || !info.groupFormed) {
+                    wifiGroupOwnerAddress = null
+                    isWifiGroupOwner = false
+                    stopWifiServer()
+                    return@requestConnectionInfo
+                }
+                isWifiGroupOwner = info.isGroupOwner
+                wifiGroupOwnerAddress = info.groupOwnerAddress?.hostAddress
+                val ownerAddress = info.groupOwnerAddress
+                if (info.isGroupOwner && ownerAddress != null) {
+                    startWifiServer(ownerAddress)
+                } else {
+                    stopWifiServer()
+                }
+            }
+        } catch (_: SecurityException) {
+            stopWifiServer()
+        }
     }
 
     private fun hasWifiDirectPermission(): Boolean {
@@ -921,91 +934,89 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
     }
 
-    /**
-     * Starts a background thread listening for incoming WiFi-Direct
-     * connections. Only the group owner's ServerSocket actually gets
-     * connections from peers (WifiPacketSender clients connect to the GO's
-     * address, resolved via the ConnectionInfoListener above). Started
-     * unconditionally in init{} since we don't know our GO/client role until
-     * a group actually forms -- harmless to have a listening socket if we
-     * end up being the client instead.
-     */
-    private fun startWifiServer() {
-        val thread = Thread {
-            try {
-                val server = ServerSocket(WIFI_PORT)
-                serverSocket = server
-                DiagLogger.ble("WiFi Direct server listening on port $WIFI_PORT")
+    // Bind only after Android reports a formed group and this device is its owner.
+    private fun startWifiServer(address: InetAddress) {
+        synchronized(wifiServerLock) {
+            if (wifiDestroyed.get()) return
+            val existing = serverSocket
+            if (existing != null && !existing.isClosed && existing.inetAddress == address) return
+            stopWifiServer()
+
+            val server = try {
+                val candidate = ServerSocket()
+                try {
+                    candidate.reuseAddress = true
+                    candidate.bind(InetSocketAddress(address, WIFI_PORT), MAX_WIFI_CLIENTS)
+                    candidate
+                } catch (e: IOException) {
+                    try { candidate.close() } catch (_: IOException) {}
+                    throw e
+                }
+            } catch (e: IOException) {
+                DiagLogger.err("WIFI", "Could not bind WiFi Direct listener", e)
+                return
+            }
+            serverSocket = server
+            val thread = Thread {
                 while (!Thread.currentThread().isInterrupted) {
                     val client = try {
                         server.accept()
-                    } catch (e: IOException) {
-                        break // socket closed, e.g. via onDestroy
+                    } catch (_: IOException) {
+                        break
                     }
-                    val addr = client.inetAddress?.hostAddress ?: "unknown"
-                    wifiClients[addr] = client
-                    DiagLogger.ble("WiFi Direct client connected: $addr")
+                    val addr = client.inetAddress?.hostAddress
+                    val admitted = synchronized(wifiServerLock) {
+                        if (addr == null || serverSocket !== server ||
+                            wifiClients.size >= MAX_WIFI_CLIENTS ||
+                            wifiClients.putIfAbsent(addr, client) != null
+                        ) {
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    if (!admitted || addr == null) {
+                        try { client.close() } catch (_: IOException) {}
+                        continue
+                    }
                     Thread { handleWifiClient(addr, client) }.apply {
                         isDaemon = true
                         start()
                     }
                 }
-            } catch (e: IOException) {
-                DiagLogger.err("WIFI", "WiFi Direct server failed to start: ${e.message}", e)
             }
+            thread.isDaemon = true
+            serverThread.set(thread)
+            thread.start()
         }
-        thread.isDaemon = true
-        serverThread.set(thread)
-        thread.start()
     }
 
-    /**
-     * Reads length-prefixed packets from one connected WiFi-Direct client,
-     * matching WifiPacketSender's exact framing (2-byte big-endian length
-     * prefix, then that many bytes of packet data). Feeds each complete
-     * packet into the same onPacketReceived entry point BLE GATT packets
-     * use, with rssi=0 as a placeholder (WiFi has no RSSI-equivalent signal
-     * quality metric used anywhere in the current routing logic).
-     */
     private fun handleWifiClient(addr: String, socket: Socket) {
+        val budget = WifiIngressBudget()
         try {
-            val input = DataInputStream(socket.getInputStream())
             while (!socket.isClosed) {
-                val len = input.readUnsignedShort()
-                val buf = ByteArray(len)
-                input.readFully(buf)
-                radioService?.onPacketReceived(buf, 0)
+                val frame = WifiFrames.read(socket, budget)
+                radioService?.onPacketReceived(frame, 0)
             }
-        } catch (e: EOFException) {
-            DiagLogger.ble("WiFi Direct client disconnected: $addr")
-        } catch (e: IOException) {
-            DiagLogger.ble("WiFi Direct client read error ($addr): ${e.message}")
+        } catch (_: IOException) {
+            // EOF, timeout, malformed frames and exhausted budgets all close the link.
         } finally {
-            wifiClients.remove(addr)
+            synchronized(wifiServerLock) {
+                wifiClients.remove(addr, socket)
+            }
             try { socket.close() } catch (_: IOException) {}
         }
     }
-    /**
-     * Stops the WiFi Direct server thread and closes its listening socket +
-     * any connected clients. Was previously an empty stub (`{}`) that did
-     * nothing -- `onDestroy()` happened to do the equivalent cleanup work
-     * inline instead of calling this, so there was no actual resource leak
-     * in the one place this was invoked from, but the stub itself was dead,
-     * misleading code: its doc-implied contract ("stop the server") was
-     * never fulfilled, and any future caller relying on it to actually stop
-     * the server (e.g. to restart on a WiFi Direct group re-formation,
-     * which this class does not currently do but plausibly could) would
-     * have silently gotten a no-op. Implemented for real here, and
-     * `onDestroy()` below now calls this instead of duplicating the same
-     * cleanup inline.
-     */
+
     private fun stopWifiServer() {
-        serverThread.get()?.interrupt()
-        try { serverSocket?.close() } catch (_: IOException) {}
-        serverSocket = null
-        wifiClients.values.forEach { try { it.close() } catch (_: IOException) {} }
-        wifiClients.clear()
-        DiagLogger.ble("WiFi Direct server stopped")
+        synchronized(wifiServerLock) {
+            val server = serverSocket
+            serverSocket = null
+            serverThread.getAndSet(null)?.interrupt()
+            try { server?.close() } catch (_: IOException) {}
+            wifiClients.values.forEach { try { it.close() } catch (_: IOException) {} }
+            wifiClients.clear()
+        }
     }
 
     override fun getCurrentRssi(peerMacAddress: String): Int {
@@ -1035,6 +1046,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     }
 
     override fun onDestroy() {
+        wifiDestroyed.set(true)
         stopHeartbeat()
         stopBleScan()
         stopBleAdvertising()
@@ -1064,6 +1076,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         private val BLE_SERVICE_UUID = ParcelUuid(UUID.fromString("0000a1b2-0000-1000-8000-00805f9b34fb"))
         const val WIFI_PORT = 4237
 
+        private const val MAX_WIFI_CLIENTS = 8
         private const val MAX_BLE_CLIENT_LINKS = 32
         private const val BLE_CONNECT_TIMEOUT_MS = 30_000L
     }

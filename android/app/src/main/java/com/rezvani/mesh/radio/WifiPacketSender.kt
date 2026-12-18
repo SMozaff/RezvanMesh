@@ -2,6 +2,7 @@ package com.rezvani.mesh.radio
 
 import android.util.Log
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.locks.ReentrantLock
@@ -17,6 +18,7 @@ class WifiPacketSender(private val ip: String, private val port: Int) {
     companion object {
         private const val TAG = "WifiPacketSender"
         private const val MAX_PACKET_SIZE = 65535
+        private const val CONNECT_TIMEOUT_MS = 5_000
     }
 
     /**
@@ -41,7 +43,7 @@ class WifiPacketSender(private val ip: String, private val port: Int) {
             out.flush()
             return true
         } catch (e: IOException) {
-            Log.e(TAG, "Failed to send WiFi packet to $ip:$port", e)
+            Log.w(TAG, "WiFi Direct send failed")
             closeSocketLocked()
             return false
         } finally {
@@ -51,8 +53,14 @@ class WifiPacketSender(private val ip: String, private val port: Int) {
 
     private fun ensureConnectedLocked() {
         if (socket == null || socket!!.isClosed) {
-            socket = Socket(ip, port)
-            Log.d(TAG, "Connected to $ip:$port")
+            val candidate = Socket()
+            try {
+                candidate.connect(InetSocketAddress(ip, port), CONNECT_TIMEOUT_MS)
+                socket = candidate
+            } catch (e: IOException) {
+                try { candidate.close() } catch (_: IOException) {}
+                throw e
+            }
         }
     }
 

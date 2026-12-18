@@ -10,8 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
-import java.io.PrintWriter
-import java.io.StringWriter
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -48,39 +47,45 @@ object DiagLogger {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var logFile: File? = null
 
-    /** Must be called once from Application.onCreate() */
+    private const val MAX_LOG_BYTES = 1_048_576L
+    private var initialized = false
+
+    /** Store bounded diagnostics in app-private storage. */
+    @Synchronized
     fun init(context: Context) {
+        if (initialized) return
+        initialized = true
         appContext = context.applicationContext
 
-        val dir = File(context.getExternalFilesDir(null), "diag")
-        dir.mkdirs()
+        val dir = File(context.filesDir, "diag")
+        if (!dir.exists() && !dir.mkdirs()) return
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        logFile = File(dir, "diag_${stamp}_$sessionId.txt")
+        val current = File(dir, "diag_${stamp}_$sessionId.txt")
+        logFile = current
+        dir.listFiles()?.filter { it.isFile && it != current }
+            ?.sortedByDescending { it.lastModified() }?.drop(2)?.forEach { it.delete() }
 
-        // Boot marker
         scope.launch {
             try {
-                logFile?.appendText(
-                    "===== SESSION $sessionId START at ${Date()} =====\n" +
-                    "Build: ${android.os.Build.MODEL} / Android ${android.os.Build.VERSION.RELEASE}\n" +
-                    "App PID: ${android.os.Process.myPid()}\n\n"
-                )
-            } catch (_: Throwable) {}
-        }
-
-        // Single background consumer – all writes serialized through one thread
-        scope.launch {
+                current.writeText("===== SESSION $sessionId START =====\n")
+            } catch (_: IOException) {}
             for (entry in writeChannel) {
                 try {
-                    logFile?.appendText("${entry.formatted()}\n")
-                } catch (_: Throwable) {}
+                    if (current.length() >= MAX_LOG_BYTES) {
+                        current.writeText("===== Earlier diagnostics rotated =====\n")
+                    }
+                    current.appendText("${entry.formatted()}\n")
+                } catch (_: IOException) {}
             }
         }
     }
 
     /** Primary logging method. Non‑blocking. */
     fun log(context: Context, tag: String, level: Level, msg: String) {
-        val entry = DiagEntry(System.currentTimeMillis(), sessionId, tag, level, msg)
+        val entry = DiagEntry(
+            System.currentTimeMillis(), sessionId, tag.take(32), level,
+            DiagnosticRedactor.redact(msg)
+        )
         _entries.value = (_entries.value + entry).takeLast(2000)
         writeChannel.trySend(entry)
     }
@@ -92,11 +97,8 @@ object DiagLogger {
 
     /** Log an error with optional throwable stack trace. */
     fun err(context: Context, tag: String, msg: String, t: Throwable? = null) {
-        val full = if (t != null) {
-            val sw = StringWriter()
-            t.printStackTrace(PrintWriter(sw))
-            "$msg\n${sw}"
-        } else msg
+        // Exception messages and stack traces can contain peer addresses and paths.
+        val full = if (t != null) "$msg (${t.javaClass.simpleName})" else msg
         log(context, tag, Level.ERROR, full)
     }
 
