@@ -20,7 +20,7 @@ interface MessageDao {
     @Update
     suspend fun update(message: MessageEntity)
 
-    @Query("UPDATE messages SET status = :status WHERE id = :messageId AND (isOutgoing = 0 OR (remoteReceivedAtMs IS NULL AND status NOT IN (2, 3)))")
+    @Query("UPDATE messages SET status = :status WHERE id = :messageId AND (isOutgoing = 0 OR (remoteReceivedAtMs IS NULL AND status NOT IN (2, 3, 5, 6)))")
     suspend fun updateStatus(messageId: String, status: Int)
 
     @Query("SELECT * FROM messages WHERE senderId = :senderId AND protocolMessageId = :protocolMessageId LIMIT 1")
@@ -34,7 +34,8 @@ interface MessageDao {
         WHERE isOutgoing = 1
           AND protocolMessageId = :protocolMessageId
           AND recipientNodeId = :ackSenderId
-          AND (senderId = :localNodeId OR senderId = '')
+          AND senderId = :localNodeId
+          AND deliveryManaged = 1
           AND remoteReceivedAtMs IS NULL AND status NOT IN (2, 3)
     """)
     suspend fun markRemoteReceived(
@@ -88,11 +89,11 @@ interface MessageDao {
 
     @Query("""
         UPDATE messages SET senderId = :owner, deliveryManaged = 1, deliveryAttempts = 0,
-        nextAttemptAtMs = 0, status = 0 WHERE id = :id AND isOutgoing = 1 AND type = 0
-        AND status = 4 AND remoteReceivedAtMs IS NULL AND protocolMessageId IS NOT NULL
+        nextAttemptAtMs = 0, retryStartedAtMs = :now, status = 0 WHERE id = :id AND isOutgoing = 1 AND type = 0
+        AND status IN (4, 6) AND remoteReceivedAtMs IS NULL AND protocolMessageId IS NOT NULL
         AND recipientNodeId IS NOT NULL AND (senderId = :owner OR senderId = '')
     """)
-    suspend fun retryDirect(id: String, owner: String): Int
+    suspend fun retryDirect(id: String, owner: String, now: Long): Int
 
     @Query("""
         UPDATE messages SET nextAttemptAtMs = :maximumDue
@@ -100,6 +101,35 @@ interface MessageDao {
         AND status IN (0, 1) AND nextAttemptAtMs > :maximumDue
     """)
     suspend fun clampDirectDue(owner: String, maximumDue: Long)
+
+    @Query("""
+        UPDATE messages SET status = 6
+        WHERE deliveryManaged = 1 AND isOutgoing = 1 AND senderId = :owner
+        AND status IN (0, 1) AND remoteReceivedAtMs IS NULL
+        AND ((nextAttemptAtMs <= :now AND deliveryAttempts >= :maxAttempts) OR retryStartedAtMs <= :cutoff)
+    """)
+    suspend fun expireDirect(owner: String, now: Long, cutoff: Long, maxAttempts: Int): Int
+
+    @Query("""
+        UPDATE messages SET retryStartedAtMs = :now
+        WHERE deliveryManaged = 1 AND isOutgoing = 1 AND senderId = :owner
+        AND status IN (0, 1) AND (retryStartedAtMs <= 0 OR retryStartedAtMs > :now)
+    """)
+    suspend fun normalizeRetryStart(owner: String, now: Long)
+
+    @Query("""
+        UPDATE messages SET status = 5 WHERE id = :id AND senderId = :owner
+        AND deliveryManaged = 1 AND isOutgoing = 1 AND status IN (0, 1)
+        AND remoteReceivedAtMs IS NULL
+    """)
+    suspend fun cancelDirect(id: String, owner: String): Int
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM messages WHERE id = :id AND senderId = :owner
+        AND deliveryManaged = 1 AND isOutgoing = 1 AND status IN (0, 1)
+        AND deliveryAttempts = :attempt AND remoteReceivedAtMs IS NULL)
+    """)
+    suspend fun isDirectClaimActive(id: String, owner: String, attempt: Int): Boolean
 
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp DESC")
     fun getMessagesForConversation(conversationId: String): Flow<List<MessageEntity>>

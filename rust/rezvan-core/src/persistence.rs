@@ -131,6 +131,14 @@ pub fn save(
     }
 
     fs::rename(&tmp, path).map_err(PersistError::Io)?;
+    // The directory entry must also be durable before the caller sends a
+    // packet that depends on this ratchet checkpoint.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(PersistError::Io)?;
+    }
     Ok(())
 }
 

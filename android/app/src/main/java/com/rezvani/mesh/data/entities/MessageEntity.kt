@@ -29,7 +29,8 @@ data class MessageEntity(
     val remoteAckSenderId: String? = null,
     @ColumnInfo(defaultValue = "0") val deliveryManaged: Boolean = false,
     @ColumnInfo(defaultValue = "0") val deliveryAttempts: Int = 0,
-    @ColumnInfo(defaultValue = "0") val nextAttemptAtMs: Long = 0
+    @ColumnInfo(defaultValue = "0") val nextAttemptAtMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val retryStartedAtMs: Long = 0
 )
 
 /** Persistent lifecycle values. Each value is tied to explicit evidence; no
@@ -42,6 +43,8 @@ object MessageStatus {
     const val REMOTE_RECEIVED = 2
     const val READ = 3 // Reserved for a future explicit read-receipt protocol.
     const val FAILED = 4
+    const val CANCELLED = 5
+    const val EXPIRED = 6
 
     @Deprecated("Use LOCAL_TRANSPORT_ACCEPTED")
     const val SENT = LOCAL_TRANSPORT_ACCEPTED

@@ -93,7 +93,8 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             status = MessageStatus.QUEUED,
             protocolMessageId = ProtocolMessageId.generateHex(),
             recipientNodeId = recipientNodeId,
-            deliveryManaged = true
+            deliveryManaged = true,
+            retryStartedAtMs = System.currentTimeMillis()
         )
         messageDao.insert(message)
         message
@@ -123,8 +124,19 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             row.content.isBlank() || row.content.toByteArray(Charsets.UTF_8).size > MAX_DIRECT_TEXT_BYTES) {
             return@withTransaction false
         }
-        messageDao.retryDirect(id, owner) == 1
+        messageDao.retryDirect(id, owner, System.currentTimeMillis()) == 1
     }
+
+    suspend fun expireDirect(owner: String, now: Long) = database.withTransaction {
+        messageDao.normalizeRetryStart(owner, now)
+        messageDao.expireDirect(owner, now, now - DeliveryRetryPolicy.MAX_AGE_MS, DeliveryRetryPolicy.MAX_ATTEMPTS)
+    }
+
+    suspend fun isDirectClaimActive(id: String, owner: String, attempt: Int): Boolean =
+        messageDao.isDirectClaimActive(id, owner, attempt)
+
+    suspend fun cancelDirect(id: String, owner: String): Boolean =
+        isNodeId(owner) && messageDao.cancelDirect(id, owner) == 1
 
     /** A receipt is committed in the same transaction as the first visible row.
      * Its encrypted tombstone survives chat/history deletion, preventing replay

@@ -22,6 +22,7 @@ import com.rezvani.mesh.data.DbKeyProvider
 import com.rezvani.mesh.data.entities.MessageStatus
 import com.rezvani.mesh.data.repositories.MessageRepository
 import com.rezvani.mesh.data.repositories.ProtocolMessageId
+import com.rezvani.mesh.data.repositories.DeliveryRetryPolicy
 import com.rezvani.mesh.ui.components.PowerState
 import com.rezvani.mesh.backup.IdentityBackupHelper
 import com.rezvani.mesh.utils.DiagLogger
@@ -412,11 +413,12 @@ class RezvanRadioService : Service() {
                             ownerSeen = owner
                             lastClamp = now
                         }
+                        deliveryRepo.expireDirect(owner, now)
                         for (row in deliveryRepo.dueDirect(owner, now, 8)) {
                             ensureActive()
                             if (isDestroyed.get() || ownNodeId?.joinToString("") { "%02x".format(it) } != owner) break
                             val attemptAt = System.currentTimeMillis()
-                            val backoff = (30_000L * (1L shl row.deliveryAttempts.coerceIn(0, 4))).coerceAtMost(300_000L)
+                            val backoff = DeliveryRetryPolicy.backoffMs(row.deliveryAttempts)
                             val attempt = deliveryRepo.claimDirect(row, owner, attemptAt, attemptAt + backoff) ?: continue
                             val peer = row.recipientNodeId.orEmpty()
                             val messageId = ProtocolMessageId.toBytes(row.protocolMessageId.orEmpty())
@@ -427,7 +429,10 @@ class RezvanRadioService : Service() {
                                 continue
                             }
                             val recipient = ByteArray(8) { peer.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
-                            val result = sendMessage(recipient, messageId, row.timestamp, body)
+                            if (!deliveryRepo.isDirectClaimActive(row.id, owner, attempt)) continue
+                            val result = sendMessage(recipient, messageId, row.timestamp, body) {
+                                deliveryRepo.isDirectClaimActive(row.id, owner, attempt)
+                            }
                             if (result is SendResult.Queued) {
                                 deliveryRepo.finishDirectAttempt(row.id, owner, attempt, MessageStatus.LOCAL_TRANSPORT_ACCEPTED)
                             }
@@ -532,7 +537,8 @@ class RezvanRadioService : Service() {
         recipient: ByteArray,
         protocolMessageId: ByteArray,
         createdAtMs: Long,
-        plaintext: ByteArray
+        plaintext: ByteArray,
+        stillActive: suspend () -> Boolean
     ): SendResult {
         if (enginePtr == 0L || radioController == null) return SendResult.NotReady
         if (protocolMessageId.size != 16) return SendResult.Failed("Invalid persistent message identity")
@@ -549,7 +555,7 @@ class RezvanRadioService : Service() {
                 )
             } ?: return SendResult.Failed("Peer does not yet support reliable delivery or has no session")
             if (!withContext(Dispatchers.IO) { saveEngineState() }) return SendResult.Failed("Cannot persist send state")
-            if (isDestroyed.get()) return SendResult.NotReady
+            if (isDestroyed.get() || !stillActive()) return SendResult.NotReady
             ActionDispatcher.dispatch(result, radio)
         } catch (e: CancellationException) {
             throw e
