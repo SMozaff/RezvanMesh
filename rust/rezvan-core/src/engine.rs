@@ -854,10 +854,8 @@ impl MeshEngine {
                         alert.verified_relays.push(relay);
                     }
                 }
-            } else {
-                if alert.receipt_forward_attempts >= 512 {
-                    return (None, Vec::new());
-                }
+            } else if alert.receipt_forward_attempts >= 512 {
+                return (None, Vec::new());
             }
         }
 
@@ -943,10 +941,15 @@ impl MeshEngine {
                 return (None, Vec::new());
             }
 
-            if header.packet_type == crate::emergency::RECEIPT && header.destination != self.node_id {
+            if header.packet_type == crate::emergency::RECEIPT && header.destination != self.node_id
+            {
                 let payload = &raw_packet[MeshPacketHeader::SIZE..payload_end];
                 let id: [u8; 16] = payload[..16].try_into().unwrap();
-                if let Some(alert) = self.emergency_seen.iter_mut().find(|alert| alert.sender == header.destination && alert.id == id) {
+                if let Some(alert) = self
+                    .emergency_seen
+                    .iter_mut()
+                    .find(|alert| alert.sender == header.destination && alert.id == id)
+                {
                     alert.receipt_forward_attempts += 1;
                 }
             }

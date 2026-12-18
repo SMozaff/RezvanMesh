@@ -302,3 +302,46 @@ fn phase06_emergency_receipt_is_distinct_and_multihop() {
         .build_emergency_receipt(sender, [0; 16])
         .is_empty());
 }
+
+#[test]
+fn phase06_sync_epochs_transfer_and_retire() {
+    let mut line = Line::new();
+    line.discover();
+    let owner = line.engines[0].node_id();
+    let member = line.engines[2].node_id();
+    let member_key = line.engines[0].peer_fingerprint(&member).unwrap();
+    let owner_key = line.engines[2].peer_fingerprint(&owner).unwrap();
+    let id = line.engines[0]
+        .managed_channel_control(1, br#"{"name":"sync","description":"","private":true}"#)
+        .unwrap();
+    let mut target = id.clone();
+    target.extend_from_slice(&member_key);
+    let token = line.engines[0].managed_channel_control(2, &target).unwrap();
+    let mut accept = owner_key.to_vec();
+    accept.extend_from_slice(&token);
+    assert_eq!(
+        line.engines[2].managed_channel_control(4, &accept),
+        Some(id.clone())
+    );
+    assert!(line.engines[0].managed_channel_control(6, &id).is_some());
+    line.engines[0].adv_sequence = 60;
+    let actions = line.engines[0].drain_channel_sync();
+    line.deliver(0, actions, 70_000_000);
+    assert_eq!(
+        line.engines[0].managed_channels[0].epoch,
+        line.engines[2].managed_channels[0].epoch
+    );
+    assert!(line.engines[0].managed_channels[0]
+        .acknowledged
+        .contains(&member));
+    assert!(line.engines[0].managed_channel_control(8, &target).is_some());
+    let actions = line.engines[0].drain_channel_sync();
+    line.deliver(0, actions, 70_001_000);
+    assert_eq!(line.engines[2].managed_channels[0].meta.owner, member);
+    assert!(line.engines[2].managed_channel_control(7, &id).is_some());
+    line.engines[2].adv_sequence = 60;
+    let actions = line.engines[2].drain_channel_sync();
+    line.deliver(2, actions, 70_002_000);
+    assert!(line.engines[0].managed_channels[0].retired);
+    assert!(line.engines[0].managed_channels[0].key.is_none());
+}
