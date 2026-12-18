@@ -749,9 +749,13 @@ impl MeshEngine {
             );
             if let Some(msg) = &result.0 {
                 if msg.message_type == 3 {
-                    if let Some(alert) = self.emergency_seen.iter_mut().find(|alert| alert.sender == msg.sender_id && alert.id == msg.conversation_id) {
+                    if let Some(alert) = self.emergency_seen.iter_mut().find(|alert| {
+                        alert.sender == msg.sender_id && alert.id == msg.conversation_id
+                    }) {
                         alert.relay_proof = raw_packet[..MeshPacketHeader::SIZE].to_vec();
-                        alert.relay_proof.extend_from_slice(&raw_packet[payload_end..]);
+                        alert
+                            .relay_proof
+                            .extend_from_slice(&raw_packet[payload_end..]);
                     }
                 }
             }
@@ -822,7 +826,9 @@ impl MeshEngine {
             let expiry = u64::from_be_bytes(payload[16..24].try_into().unwrap());
             let verified_relay = if header.destination == self.node_id && payload.len() == 123 {
                 self.verify_emergency_relay(id, header.originator, &payload[25..])
-            } else { None };
+            } else {
+                None
+            };
             let Some(alert) = self.emergency_seen.iter_mut().find(|alert| {
                 alert.sender == header.destination
                     && alert.id == id
@@ -1869,23 +1875,41 @@ impl MeshEngine {
 
     /// Verify the actual last relay's signed wrapper against the original
     /// signed alert retained in the local encrypted checkpoint.
-    fn verify_emergency_relay(&self, id: MessageId, claimant: NodeId, proof: &[u8]) -> Option<NodeId> {
-        if proof.len() != MeshPacketHeader::SIZE + MESH_PACKET_SIGNATURE_LEN { return None; }
-        let alert = self.emergency_seen.iter().find(|entry| entry.sender == self.node_id && entry.id == id)?;
+    fn verify_emergency_relay(
+        &self,
+        id: MessageId,
+        claimant: NodeId,
+        proof: &[u8],
+    ) -> Option<NodeId> {
+        if proof.len() != MeshPacketHeader::SIZE + MESH_PACKET_SIGNATURE_LEN {
+            return None;
+        }
+        let alert = self
+            .emergency_seen
+            .iter()
+            .find(|entry| entry.sender == self.node_id && entry.id == id)?;
         let wrapper = MeshPacketHeader::deserialize(proof)?;
         let original = MeshPacketHeader::deserialize(&alert.origin_packet)?;
-        if wrapper.packet_type != 0x09 || wrapper.destination != [0; 8]
-            || wrapper.originator == self.node_id || wrapper.originator == claimant
-            || wrapper.ttl == 0 || wrapper.ttl >= original.ttl
-            || wrapper.payload_len as usize != alert.origin_packet.len() {
+        if wrapper.packet_type != 0x09
+            || wrapper.destination != [0; 8]
+            || wrapper.originator == self.node_id
+            || wrapper.originator == claimant
+            || wrapper.ttl == 0
+            || wrapper.ttl >= original.ttl
+            || wrapper.payload_len as usize != alert.origin_packet.len()
+        {
             return None;
         }
         let key = self.sessions.peer_ed25519_identity(&wrapper.originator)?;
-        if !self.sessions.link_peer_allowed(&wrapper.originator, &key) { return None; }
+        if !self.sessions.link_peer_allowed(&wrapper.originator, &key) {
+            return None;
+        }
         let mut signed = proof[..MeshPacketHeader::SIZE].to_vec();
         signed.extend_from_slice(&alert.origin_packet);
         let sig = proof[MeshPacketHeader::SIZE..].try_into().ok()?;
-        self.crypto.verify(&key, &signed, &sig).then_some(wrapper.originator)
+        self.crypto
+            .verify(&key, &signed, &sig)
+            .then_some(wrapper.originator)
     }
 
     pub fn emergency_receipt_status(&self) -> Vec<u8> {
