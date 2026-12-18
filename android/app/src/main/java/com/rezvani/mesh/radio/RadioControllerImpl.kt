@@ -37,7 +37,8 @@ import java.util.concurrent.atomic.AtomicReference
 data class PeerSnapshot(
     val nodeIdHex: String,
     val rssi: Int?,
-    val connected: Boolean
+    val connected: Boolean,
+    val transports: Set<String> = emptySet()
 )
 
 class RadioControllerImpl(private val context: Context) : RadioController {
@@ -99,12 +100,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             // and best RSSI to the StateFlows the UI observes.
             val uniquePeers = (nodeIdToMac.keys + wifiLinks.keys).toSet().size
             MeshServiceConnection.nodeCount.value = uniquePeers
-            if (uniquePeers > 0) {
-                val bestRssi = cachedRssiMap.values.maxOrNull() ?: -100
-                MeshServiceConnection.signalStrength.value = "$bestRssi dBm"
-            } else {
-                MeshServiceConnection.signalStrength.value = "--"
-            }
+            val bestRssi = cachedRssiMap.values.maxOrNull()
+            MeshServiceConnection.signalStrength.value = bestRssi?.let { "$it dBm" } ?: "--"
             if (wifiRequested && !wifiDestroyed.get()) {
                 refreshWifiConnectionInfo()
                 if (wifiGroupOwnerAddress == null) startWifiDirectDiscovery()
@@ -192,6 +189,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         "scanning" to (if (isScanning.get()) 1L else 0L),
         "advertising" to (if (isAdvertising.get()) 1L else 0L),
         "wifi_ready" to wifiLinks.values.count { it.isReady }.toLong(),
+        "wifi_handshake_ms_max" to (wifiLinks.values.mapNotNull { it.setupMillis }.maxOrNull() ?: 0L),
+        "wifi_local_write_bps_max" to (wifiLinks.values.mapNotNull { it.throughput }.maxOrNull() ?: 0L),
         "wifi_admitted" to wifiAccepted.get(),
         "ble_admitted" to bleAccepted.get(),
         "transport_rejected" to admissionRejected.get()
@@ -207,7 +206,11 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                 nodeIdHex = nodeId,
                 rssi = mac?.let { cachedRssiMap[it] },
                 connected = wifiLinks[nodeId]?.isReady == true ||
-                    (mac != null && bleSenderMap.containsKey(mac))
+                    (mac != null && bleSenderMap.containsKey(mac)),
+                transports = buildSet {
+                    if (wifiLinks[nodeId]?.isReady == true) add("Wi-Fi Direct")
+                    if (mac != null && bleSenderMap.containsKey(mac)) add("BLE")
+                }
             )
         }.sortedBy { it.nodeIdHex }
 
@@ -220,7 +223,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             "wifiP2p" to (wifiP2pManager != null).toString()
         )
         if (wifiP2pManager != null) {
-            wifiP2pChannel = wifiP2pManager?.initialize(context, Looper.getMainLooper(), null)
+            ensureWifiChannel()
             setupWifiDirectReceiver()
         }
         startHeartbeat()
@@ -661,7 +664,9 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         val mac = nodeIdToMac[nodeIdHex]
         val ble = mac?.let { bleSenderMap[it] }
         val candidates = buildList {
-            if (wifi != null) add(LinkCapacity(LinkKind.WIFI, wifi.isReady,
+            val own = ownNodeId
+            // A Wi-Fi link admits only packets attributable to this immediate hop.
+            if (wifi != null && own != null && data.size >= 34 && data.copyOfRange(3, 11).contentEquals(own)) add(LinkCapacity(LinkKind.WIFI, wifi.isReady,
                 WifiMeshLink.MAX_PACKET, wifi.queuedBytes, bytesPerSecond = wifi.throughput))
             if (mac != null && ble != null) add(LinkCapacity(LinkKind.BLE, true,
                 BleFragmenter.maxPacketBytes(negotiatedMtuByMac[mac] ?: 23),
@@ -809,7 +814,25 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
     }
 
-    override fun isWifiDirectSupported() = wifiP2pManager != null
+    override fun isWifiDirectSupported() = wifiP2pManager != null &&
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
+
+    private fun ensureWifiChannel(): WifiP2pManager.Channel? {
+        if (wifiDestroyed.get() || !isWifiDirectSupported()) return null
+        wifiP2pChannel?.let { return it }
+        wifiP2pChannel = runCatching {
+            wifiP2pManager?.initialize(context, Looper.getMainLooper()) {
+                wifiP2pChannel = null
+                wifiRegistered = false
+                wifiRequestAdded = false
+                wifiRegistering = false
+                wifiRefreshPending = false
+                wifiGroupOwnerAddress = null
+                stopWifiServer()
+            }
+        }.getOrNull()
+        return wifiP2pChannel
+    }
 
     @Volatile private var wifiRequested = false
     @Volatile private var wifiGroupOwnerAddress: String? = null
@@ -819,6 +842,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private var wifiLastDiscovery = -30_000L
     private var wifiLastConnect = -60_000L
     private var wifiRefreshPending = false
+    @Volatile private var groupRequestedByService = false
 
     private fun wifiListener(ok: () -> Unit = {}, failed: () -> Unit = {}) =
         object : WifiP2pManager.ActionListener {
@@ -831,8 +855,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         wifiRequested = true
         heartbeatHandler.post {
             val manager = wifiP2pManager ?: return@post
-            val channel = wifiP2pChannel ?: return@post
             if (wifiDestroyed.get() || !wifiRequested || !hasWifiDirectPermission()) return@post
+            val channel = ensureWifiChannel() ?: return@post
             if (wifiRegistering) return@post
             try {
                 if (!wifiRegistered) {
@@ -901,7 +925,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
         return try {
             manager.connect(channel, WifiP2pConfig().apply { deviceAddress = peerMacAddress },
-                wifiListener(failed = { DiagLogger.ble("WiFi group connection refused") }))
+                wifiListener(ok = { groupRequestedByService = true }, failed = { DiagLogger.ble("WiFi group connection refused") }))
             true
         } catch (_: Exception) { false }
     }
@@ -1050,7 +1074,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                 thread.isDaemon = true
                 serverThread.set(thread)
                 thread.start()
-            } else if (wifiSockets.isEmpty()) {
+            } else if (wifiSockets.isEmpty() && (transportBattery > 10 || transportCharging)) {
                 val socket = Socket()
                 wifiSockets.add(socket)
                 Thread {
@@ -1159,6 +1183,10 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         try { context.unregisterReceiver(btStateReceiver) } catch (_: Throwable) {}
         try { wifiDirectReceiver?.let { context.unregisterReceiver(it) } } catch (_: Throwable) {}
         stopWifiServer()
+        if (groupRequestedByService) {
+            runCatching { wifiP2pChannel?.let { wifiP2pManager?.cancelConnect(it, null) } }
+            runCatching { wifiP2pChannel?.let { wifiP2pManager?.removeGroup(it, null) } }
+        }
         wifiWatchdog.shutdownNow()
         wifiRequested = false
         runCatching { wifiP2pChannel?.let { wifiP2pManager?.clearLocalServices(it, null) } }
