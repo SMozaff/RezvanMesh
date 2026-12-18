@@ -274,7 +274,14 @@ impl MeshEngine {
         // after the payload.
         let needs_sig = matches!(
             header.packet_type,
-            0x01 | 0x03 | 0x04 | 0x05 | 0x06 | 0x08 | 0x09 | PACKET_TYPE_MESSAGE_ACK | PACKET_TYPE_SIGNED_DIRECT
+            0x01 | 0x03
+                | 0x04
+                | 0x05
+                | 0x06
+                | 0x08
+                | 0x09
+                | PACKET_TYPE_MESSAGE_ACK
+                | PACKET_TYPE_SIGNED_DIRECT
         );
 
         // The frame must be *exactly* as long as the header claims, for signed
@@ -773,7 +780,9 @@ impl MeshEngine {
         queue.retain(|entry| {
             entry.eligible(now)
                 && entry.header().is_some_and(|header| {
-                    self.sessions.peer_ed25519_identity(&header.originator).is_some()
+                    self.sessions
+                        .peer_ed25519_identity(&header.originator)
+                        .is_some()
                         && !self.sessions.peer_identity_changed(&header.originator)
                 })
         });

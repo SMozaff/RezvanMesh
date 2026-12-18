@@ -9,8 +9,8 @@ use std::sync::{Arc, LazyLock};
 mod action;
 mod engine;
 mod persistence;
-mod relay_queue;
 mod power;
+mod relay_queue;
 mod routing;
 mod session;
 

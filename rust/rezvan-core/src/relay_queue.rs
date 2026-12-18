@@ -49,7 +49,10 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn is_durable_type(packet_type: u8) -> bool {
-    matches!(packet_type, PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK)
+    matches!(
+        packet_type,
+        PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK
+    )
 }
 
 /// Every caller must verify the original signature and identity binding first.
@@ -94,7 +97,8 @@ pub fn admit(queue: &mut Vec<RelayEntry>, entry: RelayEntry, now: u64) -> bool {
         }
     }
     if origin_count >= MAX_PER_ORIGIN
-        || (!ack && (data_count >= MAX_DATA_ENTRIES || data_bytes + entry.packet.len() > MAX_DATA_BYTES))
+        || (!ack
+            && (data_count >= MAX_DATA_ENTRIES || data_bytes + entry.packet.len() > MAX_DATA_BYTES))
     {
         return false;
     }
