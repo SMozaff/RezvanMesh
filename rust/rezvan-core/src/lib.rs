@@ -557,8 +557,9 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeBuildEmergencyReceipt(
     let Ok(id) = jbytearray_to_array::<16>(&mut env, &id) else {
         return std::ptr::null_mut();
     };
-    let Some(actions) = with_engine(core_ptr, |engine| engine.build_emergency_receipt(sender, id))
-    else {
+    let Some(actions) = with_engine(core_ptr, |engine| {
+        engine.build_emergency_receipt(sender, id)
+    }) else {
         return std::ptr::null_mut();
     };
     if actions.is_empty() {

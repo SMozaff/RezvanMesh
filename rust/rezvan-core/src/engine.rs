@@ -1740,9 +1740,11 @@ impl MeshEngine {
         if sender == self.node_id {
             return Vec::new();
         }
-        let Some(alert) = self.emergency_seen.iter().find(|alert| {
-            alert.sender == sender && alert.id == id && alert.expires > now
-        }) else {
+        let Some(alert) = self
+            .emergency_seen
+            .iter()
+            .find(|alert| alert.sender == sender && alert.id == id && alert.expires > now)
+        else {
             return Vec::new();
         };
         let mut payload = id.to_vec();
