@@ -94,9 +94,16 @@ internal class WifiMeshLink(
 
     /** Includes the in-flight packet in capacity until write completion. */
     fun offer(packet: ByteArray): Boolean = synchronized(lock) {
+        val urgent = isEmergencyPacket(packet)
+        if (!urgent && (queue.size >= MAX_PACKETS - 4 || packet.size > MAX_BYTES - bytes - 4096)) return@synchronized false
+        if (urgent && queue.count(::isEmergencyPacket) >= 4) return@synchronized false
         if (!isReady || packet.size !in 34..MAX_PACKET ||
             queue.size >= MAX_PACKETS || packet.size > MAX_BYTES - bytes) return@synchronized false
-        queue.addLast(packet.copyOf())
+        if (urgent && queue.isNotEmpty()) {
+            val head = queue.removeFirst()
+            queue.addFirst(packet.copyOf())
+            queue.addFirst(head)
+        } else queue.addLast(packet.copyOf())
         bytes += packet.size
         lock.notifyAll()
         true

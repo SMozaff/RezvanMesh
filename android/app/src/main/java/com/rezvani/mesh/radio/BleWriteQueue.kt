@@ -21,9 +21,17 @@ internal class BleWriteQueue(
     val size: Int get() = packets.size
 
     fun offer(packet: ByteArray, mtu: Int): Boolean {
+        val urgent = isEmergencyPacket(packet)
+        val reserve = if (maxPackets >= 16) 4 else 0
+        if (!urgent && (size >= maxPackets - reserve || packet.size > maxBytes - bytes - reserve * 1024)) return false
+        if (urgent && packets.count(::isEmergencyPacket) >= 4) return false
         if (!BleFragmenter.canFragment(packet.size, mtu) ||
             size >= maxPackets || packet.size > maxBytes - bytes) return false
-        packets.addLast(packet.copyOf())
+        if (urgent && packets.isNotEmpty()) {
+            val head = packets.removeFirst()
+            packets.addFirst(packet.copyOf())
+            packets.addFirst(head)
+        } else packets.addLast(packet.copyOf())
         bytes += packet.size
         return true
     }

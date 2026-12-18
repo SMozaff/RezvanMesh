@@ -73,6 +73,10 @@ pub struct PersistedEngineState {
     pub room_events: Vec<crate::room_journal::RoomEvent>,
     #[serde(default)]
     pub custody_receipts: Vec<crate::relay_queue::CustodyReceipt>,
+    #[serde(default)]
+    pub emergency_seen: Vec<crate::emergency::Seen>,
+    #[serde(default)]
+    pub managed_channels: Vec<crate::managed_channel::Channel>,
 }
 
 #[derive(Debug)]

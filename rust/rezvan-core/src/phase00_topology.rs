@@ -171,7 +171,9 @@ fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
     let mut line = Line::new();
     line.discover();
 
-    let original = line.engines[0].build_signed_packet(0x03, 2, &[0; 8], b"signed");
+    let now = crate::relay_queue::now_secs();
+    let payload = crate::emergency::encode([1; 16], now, b"signed").unwrap();
+    let original = line.engines[0].build_signed_packet(0x03, 2, &[0; 8], &payload);
     let (message, actions) = line.engines[1].process_incoming(&original, -60, 1);
     assert!(message.is_some());
     let Action::SendBlePacket {
@@ -196,7 +198,8 @@ fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
         .iter()
         .any(|a| matches!(a, Action::SendBlePacket { .. })));
 
-    let limited = line.engines[0].build_signed_packet(0x03, 1, &[0; 8], b"local");
+    let payload = crate::emergency::encode([2; 16], now, b"local").unwrap();
+    let limited = line.engines[0].build_signed_packet(0x03, 1, &[0; 8], &payload);
     let (message, actions) = line.engines[1].process_incoming(&limited, -60, 4);
     assert!(message.is_some());
     assert!(!actions
@@ -271,4 +274,30 @@ fn phase02_star_partition_ages_and_reconverges() {
     star.drain_relays(331_000_000);
     assert_eq!(star.messages.len(), 1);
     assert_eq!(star.messages[0].0, 4);
+}
+
+#[test]
+fn phase06_emergency_receipt_is_distinct_and_multihop() {
+    let mut line = Line::new();
+    line.discover();
+    let sender = line.engines[0].node_id();
+    let actions = line.engines[0].send_broadcast(b"emergency");
+    line.deliver(0, actions, 70_000_000);
+    let id = line
+        .messages
+        .iter()
+        .find(|(receiver, _)| *receiver == 2)
+        .unwrap()
+        .1
+        .conversation_id;
+    let receipt = line.engines[2].build_emergency_receipt(sender, id);
+    line.deliver(2, receipt, 70_001_000);
+    let repeat = line.engines[2].build_emergency_receipt(sender, id);
+    line.deliver(2, repeat, 70_002_000);
+    let status: serde_json::Value =
+        serde_json::from_slice(&line.engines[0].emergency_receipt_status()).unwrap();
+    assert_eq!(status[0]["confirmed"], 1);
+    assert!(line.engines[2]
+        .build_emergency_receipt(sender, [0; 16])
+        .is_empty());
 }

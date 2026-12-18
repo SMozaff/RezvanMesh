@@ -33,6 +33,8 @@ pub struct MeshEngine {
     relay_queue: Vec<RelayEntry>,
     room_events: Vec<RoomEvent>,
     custody_receipts: Vec<CustodyReceipt>,
+    emergency_seen: Vec<crate::emergency::Seen>,
+    managed_channels: Vec<crate::managed_channel::Channel>,
 }
 
 impl MeshEngine {
@@ -62,6 +64,8 @@ impl MeshEngine {
             relay_queue: Vec::new(),
             room_events: Vec::new(),
             custody_receipts: Vec::new(),
+            emergency_seen: Vec::new(),
+            managed_channels: Vec::new(),
         }
     }
 
@@ -145,6 +149,33 @@ impl MeshEngine {
                 target: crate::action::BROADCAST_TARGET,
                 data: packet,
             });
+        }
+
+        // Publish at most one owner-controlled public channel per discovery cycle.
+        if seq.is_multiple_of(ogm_interval * 3) {
+            let public: Vec<_> = self
+                .managed_channels
+                .iter()
+                .filter(|channel| {
+                    channel.meta.owner == self.node_id && !channel.meta.private && !channel.left
+                })
+                .map(|channel| channel.meta.clone())
+                .collect();
+            if !public.is_empty() {
+                let index = (seq / (ogm_interval * 3)) as usize % public.len();
+                if let Ok(payload) = serde_json::to_vec(&public[index]) {
+                    let packet = self.build_signed_packet(
+                        crate::managed_channel::ADVERT,
+                        4,
+                        &[0; 8],
+                        &payload,
+                    );
+                    actions.push(Action::SendBlePacket {
+                        target: crate::action::BROADCAST_TARGET,
+                        data: packet,
+                    });
+                }
+            }
         }
 
         // Multi-hop OGM broadcast (packet type 0x01), so routes propagate
@@ -425,6 +456,8 @@ impl MeshEngine {
                 | PACKET_TYPE_MESSAGE_ACK
                 | PACKET_TYPE_SIGNED_DIRECT
                 | PACKET_TYPE_CUSTODY_ACK
+                | crate::managed_channel::ADVERT
+                | crate::emergency::RECEIPT
         );
 
         // The frame must be *exactly* as long as the header claims, for signed
@@ -664,7 +697,11 @@ impl MeshEngine {
             if budget.is_some()
                 || !matches!(
                     original.packet_type,
-                    0x03 | 0x06 | PACKET_TYPE_MESSAGE_ACK | PACKET_TYPE_SIGNED_DIRECT
+                    0x03 | 0x06
+                        | PACKET_TYPE_MESSAGE_ACK
+                        | PACKET_TYPE_SIGNED_DIRECT
+                        | crate::managed_channel::ADVERT
+                        | crate::emergency::RECEIPT
                 )
                 || header.destination != original.destination
                 || (relay_queue::is_durable_type(original.packet_type)
@@ -695,11 +732,100 @@ impl MeshEngine {
             );
         }
 
+        // Validate emergency semantics before relay admission, not merely UI dispatch.
+        if header.packet_type == 0x03 {
+            let now = relay_queue::now_secs();
+            let Some(alert) =
+                crate::emergency::parse(&raw_packet[MeshPacketHeader::SIZE..payload_end], now)
+            else {
+                return (None, Vec::new());
+            };
+            let Some(key) = self.sessions.peer_ed25519_identity(&header.originator) else {
+                return (None, Vec::new());
+            };
+            if header.destination != [0; 8]
+                || header.ttl == 0
+                || header.ttl > crate::emergency::TTL
+                || !self.sessions.link_peer_allowed(&header.originator, &key)
+                || !crate::emergency::admit(
+                    &mut self.emergency_seen,
+                    header.originator,
+                    &alert,
+                    now,
+                )
+            {
+                return (None, Vec::new());
+            }
+        }
+
+        if header.packet_type == crate::emergency::RECEIPT {
+            let payload = &raw_packet[MeshPacketHeader::SIZE..payload_end];
+            if payload.len() != 24
+                || header.destination == [0; 8]
+                || header.destination == header.originator
+                || header.ttl == 0
+                || header.ttl > crate::emergency::TTL
+            {
+                return (None, Vec::new());
+            }
+            let Some(key) = self.sessions.peer_ed25519_identity(&header.originator) else {
+                return (None, Vec::new());
+            };
+            if !self.sessions.link_peer_allowed(&header.originator, &key) {
+                return (None, Vec::new());
+            }
+            let now = relay_queue::now_secs();
+            let id: [u8; 16] = payload[..16].try_into().unwrap();
+            let expiry = u64::from_be_bytes(payload[16..].try_into().unwrap());
+            let Some(alert) = self.emergency_seen.iter_mut().find(|alert| {
+                alert.sender == header.destination
+                    && alert.id == id
+                    && alert.expires == expiry
+                    && expiry > now
+            }) else {
+                return (None, Vec::new());
+            };
+            // Only admit one signed receipt per peer and accepted alert at
+            // this node. Unrelated receipts cannot consume relay capacity.
+            if alert.confirmations.len() >= crate::emergency::MAX_CONFIRMATIONS
+                || alert.confirmations.contains(&header.originator)
+            {
+                return (None, Vec::new());
+            }
+            alert.confirmations.push(header.originator);
+        }
+
+        if header.packet_type == crate::managed_channel::ADVERT {
+            if payload_end - MeshPacketHeader::SIZE > 1024 {
+                return (None, Vec::new());
+            }
+            let Ok(meta) = serde_json::from_slice::<crate::managed_channel::Metadata>(
+                &raw_packet[MeshPacketHeader::SIZE..payload_end],
+            ) else {
+                return (None, Vec::new());
+            };
+            if header.destination != [0; 8]
+                || header.ttl == 0
+                || header.ttl > 4
+                || !meta.valid()
+                || meta.private
+                || meta.owner != header.originator
+                || payload_end - MeshPacketHeader::SIZE > 1024
+            {
+                return (None, Vec::new());
+            }
+        }
+
         // Relay direct packets with a decreasing hop budget. Signed packets
         // are preserved inside a separately signed forwarding envelope.
         let is_relay_candidate = matches!(
             header.packet_type,
-            0x02 | 0x03 | 0x06 | PACKET_TYPE_MESSAGE_ACK | PACKET_TYPE_SIGNED_DIRECT
+            0x02 | 0x03
+                | 0x06
+                | PACKET_TYPE_MESSAGE_ACK
+                | PACKET_TYPE_SIGNED_DIRECT
+                | crate::managed_channel::ADVERT
+                | crate::emergency::RECEIPT
         );
         if is_relay_candidate {
             // An exact repeat from the same upstream relay can regenerate
@@ -1153,25 +1279,72 @@ impl MeshEngine {
                 (None, Vec::new())
             }
             0x03 => {
-                // Emergency broadcast -- signature verified above. May be
-                // unencrypted (public-safety case: decrypt if session exists,
-                // otherwise use plaintext directly).
-                if let Some(payload) = raw_packet.get(MeshPacketHeader::SIZE..payload_end) {
-                    let content = self
-                        .sessions
-                        .decrypt(&header.originator, payload)
-                        .unwrap_or_else(|_| payload.to_vec());
-                    return (
-                        Some(DecryptedMessage {
-                            conversation_id: [0u8; 16],
-                            sender_id: header.originator,
-                            timestamp: timestamp / 1_000,
-                            message_type: 3,
-                            protocol_message_id: None,
-                            content,
-                        }),
-                        Vec::new(),
-                    );
+                // Public authenticated alert. Never attempt implicit Olm
+                // decryption or downgrade malformed ciphertext to plaintext.
+                let Some(alert) = crate::emergency::parse(
+                    &raw_packet[MeshPacketHeader::SIZE..payload_end],
+                    relay_queue::now_secs(),
+                ) else {
+                    return (None, Vec::new());
+                };
+                (
+                    Some(DecryptedMessage {
+                        conversation_id: alert.id,
+                        sender_id: header.originator,
+                        timestamp: alert.created * 1000,
+                        message_type: 3,
+                        protocol_message_id: None,
+                        content: alert.body.to_vec(),
+                    }),
+                    Vec::new(),
+                )
+            }
+            crate::emergency::RECEIPT => {
+                // Receipt admission above updates persisted distinct peers.
+                // A diagnostic action causes the Android durable checkpoint.
+                (
+                    None,
+                    vec![Action::DiagLog {
+                        tag: "EMERGENCY".into(),
+                        level: 1,
+                        message: "Authenticated emergency receipt admitted".into(),
+                    }],
+                )
+            }
+            crate::managed_channel::ADVERT => {
+                if let Ok(meta) = serde_json::from_slice::<crate::managed_channel::Metadata>(
+                    &raw_packet[MeshPacketHeader::SIZE..payload_end],
+                ) {
+                    if self.managed_channels.len() < crate::managed_channel::MAX_CHANNELS
+                        && self
+                            .managed_channels
+                            .iter()
+                            .filter(|channel| channel.epoch == 0)
+                            .count()
+                            < 64
+                        && self
+                            .managed_channels
+                            .iter()
+                            .filter(|channel| {
+                                channel.epoch == 0 && channel.meta.owner == meta.owner
+                            })
+                            .count()
+                            < 4
+                        && !self
+                            .managed_channels
+                            .iter()
+                            .any(|channel| channel.meta.id == meta.id)
+                        && self.sessions.channel_key(meta.id).is_none()
+                    {
+                        self.managed_channels.push(crate::managed_channel::Channel {
+                            meta,
+                            epoch: 0,
+                            members: Vec::new(),
+                            key: None,
+                            expires: 0,
+                            left: false,
+                        });
+                    }
                 }
                 (None, Vec::new())
             }
@@ -1190,9 +1363,28 @@ impl MeshEngine {
 
                 let channel_id =
                     u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                let sender_key_wire = &payload[4..];
-
-                let key = match self.sessions.channel_key(channel_id) {
+                let managed = self
+                    .managed_channels
+                    .iter()
+                    .find(|channel| channel.meta.id == channel_id);
+                let (sender_key_wire, managed_key) = if let Some(channel) = managed {
+                    let now = relay_queue::now_secs();
+                    if !channel.active_for(&self.node_id, now)
+                        || !channel.active_for(&header.originator, now)
+                        || payload.len() < 16
+                        || &payload[4..8] != b"RZC1"
+                        || payload[8..16] != channel.epoch.to_be_bytes()
+                    {
+                        return (None, Vec::new());
+                    }
+                    (&payload[16..], channel.key)
+                } else {
+                    if payload.get(4..8) == Some(b"RZC1") {
+                        return (None, Vec::new());
+                    }
+                    (&payload[4..], self.sessions.channel_key(channel_id))
+                };
+                let key = match managed_key {
                     Some(k) => k,
                     None => return (None, Vec::new()), // not a member of this channel
                 };
@@ -1213,8 +1405,20 @@ impl MeshEngine {
                     }]),
                 };
 
+                if !self
+                    .sessions
+                    .link_peer_allowed(&header.originator, &expected_sender)
+                {
+                    return (None, Vec::new());
+                }
                 match rezvan_crypto::sender_key::decrypt(&key, &expected_sender, sender_key_wire) {
-                    Some(plain) => {
+                    Some(mut plain) => {
+                        if managed.is_some() {
+                            if plain.len() < 16 || plain[..16] != payload[..16] {
+                                return (None, Vec::new());
+                            }
+                            plain.drain(..16);
+                        }
                         // Channel messages are distinguished from 1:1/broadcast
                         // by message_type=6; conversation_id carries the
                         // channel_id (big-endian u32) in its first 4 bytes,
@@ -1530,6 +1734,53 @@ impl MeshEngine {
         }]
     }
 
+    /// Called only after Android has stored the emergency alert.
+    pub fn build_emergency_receipt(&mut self, sender: NodeId, id: MessageId) -> Vec<Action> {
+        let now = relay_queue::now_secs();
+        if sender == self.node_id {
+            return Vec::new();
+        }
+        let Some(alert) = self
+            .emergency_seen
+            .iter()
+            .find(|alert| alert.sender == sender && alert.id == id && alert.expires > now)
+        else {
+            return Vec::new();
+        };
+        let mut payload = id.to_vec();
+        payload.extend_from_slice(&alert.expires.to_be_bytes());
+        let packet = self.build_signed_packet(
+            crate::emergency::RECEIPT,
+            crate::emergency::TTL,
+            &sender,
+            &payload,
+        );
+        let target = MeshPacketHeader::deserialize(&packet)
+            .map(|header| header.next_hop)
+            .unwrap_or(sender);
+        vec![Action::SendBlePacket {
+            target,
+            data: packet,
+        }]
+    }
+
+    pub fn emergency_receipt_status(&self) -> Vec<u8> {
+        let now = relay_queue::now_secs();
+        let statuses: Vec<_> = self
+            .emergency_seen
+            .iter()
+            .filter(|alert| alert.sender == self.node_id && alert.expires > now)
+            .map(|alert| {
+                serde_json::json!({
+                    "id": alert.id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    "confirmed": alert.confirmations.len(),
+                    "expires": alert.expires
+                })
+            })
+            .collect();
+        serde_json::to_vec(&statuses).unwrap_or_default()
+    }
+
     /// Build an encrypted, Ed25519-signed receipt acknowledgement after the
     /// Android receiver has durably persisted the original message.
     pub fn build_received_ack(
@@ -1566,8 +1817,22 @@ impl MeshEngine {
     }
 
     pub fn send_broadcast(&mut self, message: &[u8]) -> Vec<Action> {
-        // Emergency broadcast: signed (type 0x03), broadcast to all peers.
-        let packet = self.build_signed_packet(0x03, 15, &[0u8; 8], message);
+        let now = relay_queue::now_secs();
+        let id: [u8; 16] = self
+            .crypto
+            .random_bytes(16)
+            .try_into()
+            .expect("fixed random length");
+        let Some(payload) = crate::emergency::encode(id, now, message) else {
+            return Vec::new();
+        };
+        let Some(alert) = crate::emergency::parse(&payload, now) else {
+            return Vec::new();
+        };
+        if !crate::emergency::admit(&mut self.emergency_seen, self.node_id, &alert, now) {
+            return Vec::new();
+        }
+        let packet = self.build_signed_packet(0x03, crate::emergency::TTL, &[0u8; 8], &payload);
         vec![Action::SendBlePacket {
             target: crate::action::BROADCAST_TARGET,
             data: packet,
@@ -1671,6 +1936,8 @@ impl MeshEngine {
             relay_queue: self.relay_queue.clone(),
             room_events: self.room_events.clone(),
             custody_receipts: self.custody_receipts.clone(),
+            emergency_seen: self.emergency_seen.clone(),
+            managed_channels: self.managed_channels.clone(),
         })
     }
 
@@ -1694,6 +1961,21 @@ impl MeshEngine {
         self.relay_queue.clear();
         let now = relay_queue::now_secs();
         self.custody_receipts.clear();
+        self.managed_channels = state
+            .managed_channels
+            .into_iter()
+            .filter(|channel| channel.valid())
+            .take(crate::managed_channel::MAX_CHANNELS)
+            .collect();
+        self.emergency_seen = state
+            .emergency_seen
+            .into_iter()
+            .filter(|entry| {
+                entry.expires > now
+                    && entry.confirmations.len() <= crate::emergency::MAX_CONFIRMATIONS
+            })
+            .take(256)
+            .collect();
         for receipt in state.custody_receipts {
             relay_queue::remember_receipt(&mut self.custody_receipts, receipt, now);
         }
@@ -1790,16 +2072,32 @@ impl MeshEngine {
     /// Returns an empty action list if we don't have a key for this channel
     /// yet (haven't created or joined it).
     pub fn send_channel_message(&mut self, channel_id: u32, plaintext: &[u8]) -> Vec<Action> {
-        let key = match self.sessions.channel_key(channel_id) {
-            Some(k) => k,
-            None => return Vec::new(),
+        if plaintext.is_empty() || plaintext.len() > 4096 {
+            return Vec::new();
+        }
+        let mut payload = channel_id.to_be_bytes().to_vec();
+        let mut bound_plain = Vec::new();
+        let key = if let Some(channel) = self
+            .managed_channels
+            .iter()
+            .find(|channel| channel.meta.id == channel_id)
+        {
+            if !channel.active_for(&self.node_id, relay_queue::now_secs()) {
+                return Vec::new();
+            }
+            payload.extend_from_slice(b"RZC1");
+            payload.extend_from_slice(&channel.epoch.to_be_bytes());
+            bound_plain.extend_from_slice(&payload);
+            channel.key
+        } else {
+            self.sessions.channel_key(channel_id)
         };
-
+        let Some(key) = key else {
+            return Vec::new();
+        };
+        bound_plain.extend_from_slice(plaintext);
         let identity = self.sessions.identity();
-        let sender_key_wire = rezvan_crypto::sender_key::encrypt(&key, plaintext, &identity);
-
-        let mut payload = Vec::with_capacity(4 + sender_key_wire.len());
-        payload.extend_from_slice(&channel_id.to_be_bytes());
+        let sender_key_wire = rezvan_crypto::sender_key::encrypt(&key, &bound_plain, &identity);
         payload.extend_from_slice(&sender_key_wire);
 
         let packet = self.build_signed_packet(0x06, 10, &crate::action::BROADCAST_TARGET, &payload);
@@ -1807,6 +2105,187 @@ impl MeshEngine {
             target: crate::action::BROADCAST_TARGET,
             data: packet,
         }]
+    }
+
+    /// Local commands are intentionally separate from mesh packets. Grants are
+    /// exported as encrypted, recipient-specific tokens for explicit handoff.
+    pub fn managed_channel_control(&mut self, op: i32, data: &[u8]) -> Option<Vec<u8>> {
+        use crate::managed_channel::{
+            Channel, Create, Metadata, LEASE_SECS, MAX_CHANNELS, MAX_MEMBERS,
+        };
+        if data.len() > 16384 {
+            return None;
+        }
+        let now = relay_queue::now_secs();
+        if op == 0 {
+            let view: Vec<_> = self.managed_channels.iter().map(|channel| {
+                serde_json::json!({
+                    "id": channel.meta.id, "name": channel.meta.name,
+                    "description": channel.meta.description, "private": channel.meta.private,
+                    "owner": channel.meta.owner.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    "epoch": channel.epoch, "members": channel.members.len(),
+                    "joined": channel.active_for(&self.node_id, now),
+                    "isOwner": channel.meta.owner == self.node_id && !channel.left,
+                    "expires": channel.expires
+                })
+            }).collect();
+            return serde_json::to_vec(&view).ok();
+        }
+        if op == 1 {
+            if self.managed_channels.len() >= MAX_CHANNELS {
+                return None;
+            }
+            let input: Create = serde_json::from_slice(data).ok()?;
+            let id = u32::from_be_bytes(self.crypto.random_bytes(4).try_into().ok()?) & 0x7fff_ffff;
+            let meta = Metadata {
+                id,
+                owner: self.node_id,
+                name: input.name,
+                description: input.description,
+                private: input.private,
+            };
+            if !meta.valid()
+                || self
+                    .managed_channels
+                    .iter()
+                    .any(|channel| channel.meta.id == id)
+                || self.sessions.channel_key(id).is_some()
+            {
+                return None;
+            }
+            self.managed_channels.push(Channel {
+                meta,
+                epoch: 1,
+                members: vec![self.node_id],
+                key: Some(self.crypto.generate_sender_key()),
+                expires: now + LEASE_SECS,
+                left: false,
+            });
+            return Some(id.to_be_bytes().to_vec());
+        }
+        if op == 4 {
+            // Expected owner is provided locally, independently of the token.
+            let owner: NodeId = data.get(..8)?.try_into().ok()?;
+            let token = data.get(8..)?;
+            if token.len() < 20 + 64
+                || &token[..4] != b"RZG1"
+                || token[4..12] != owner
+                || token[12..20] != self.node_id
+            {
+                return None;
+            }
+            let key = self.sessions.peer_ed25519_identity(&owner)?;
+            let end = token.len() - 64;
+            let signature = token[end..].try_into().ok()?;
+            if !self.sessions.link_peer_allowed(&owner, &key)
+                || rezvan_common::compute_node_id(&key) != owner
+                || !self.crypto.verify(&key, &token[..end], &signature)
+            {
+                return None;
+            }
+            let plain = self.sessions.decrypt(&owner, &token[20..end]).ok()?;
+            let incoming: Channel = serde_json::from_slice(&plain).ok()?;
+            if !incoming.valid()
+                || incoming.meta.owner != owner
+                || !incoming.active_for(&self.node_id, now)
+                || incoming.expires > now + LEASE_SECS + 30
+                || self.sessions.channel_key(incoming.meta.id).is_some()
+            {
+                return None;
+            }
+            let id = incoming.meta.id;
+            if let Some(current) = self
+                .managed_channels
+                .iter_mut()
+                .find(|channel| channel.meta.id == id)
+            {
+                if current.meta.owner != owner
+                    || incoming.epoch < current.epoch
+                    || (incoming.epoch == current.epoch
+                        && (current.left
+                            || current.key != incoming.key
+                            || current.members != incoming.members
+                            || incoming.expires < current.expires))
+                {
+                    return None;
+                }
+                *current = incoming;
+            } else {
+                if self.managed_channels.len() >= MAX_CHANNELS {
+                    return None;
+                }
+                self.managed_channels.push(incoming);
+            }
+            return Some(id.to_be_bytes().to_vec());
+        }
+        let id = u32::from_be_bytes(data.get(..4)?.try_into().ok()?);
+        let index = self
+            .managed_channels
+            .iter()
+            .position(|channel| channel.meta.id == id)?;
+        let mut channel = self.managed_channels[index].clone();
+        if op == 5 {
+            channel.key = None;
+            channel.left = true;
+            self.managed_channels[index] = channel;
+            return Some(vec![1]);
+        }
+        if channel.meta.owner != self.node_id || channel.left {
+            return None;
+        }
+        if op == 6 {
+            channel.epoch = channel.epoch.checked_add(1)?;
+            channel.key = Some(self.crypto.generate_sender_key());
+            channel.expires = now + LEASE_SECS;
+            self.managed_channels[index] = channel;
+            return Some(vec![1]);
+        }
+        let peer: NodeId = data.get(4..12)?.try_into().ok()?;
+        if data.len() != 12 || peer == self.node_id || peer == [0; 8] {
+            return None;
+        }
+        if op == 3 {
+            if !channel.members.contains(&peer) {
+                return None;
+            }
+            channel.members.retain(|member| *member != peer);
+            channel.epoch = channel.epoch.checked_add(1)?;
+            channel.key = Some(self.crypto.generate_sender_key());
+            channel.expires = now + LEASE_SECS;
+            self.managed_channels[index] = channel;
+            return Some(vec![1]);
+        }
+        if op != 2 {
+            return None;
+        }
+        let peer_key = self.sessions.peer_ed25519_identity(&peer)?;
+        if !self.sessions.link_peer_allowed(&peer, &peer_key)
+            || rezvan_common::compute_node_id(&peer_key) != peer
+        {
+            return None;
+        }
+        if !channel.members.contains(&peer) {
+            if channel.members.len() >= MAX_MEMBERS {
+                return None;
+            }
+            channel.members.push(peer);
+            channel.epoch = channel.epoch.checked_add(1)?;
+            channel.key = Some(self.crypto.generate_sender_key());
+            channel.expires = now + LEASE_SECS;
+        }
+        if channel.expires <= now {
+            return None;
+        }
+        let plain = serde_json::to_vec(&channel).ok()?;
+        let encrypted = self.sessions.encrypt(&peer, &plain).ok()?;
+        let mut token = b"RZG1".to_vec();
+        token.extend_from_slice(&self.node_id);
+        token.extend_from_slice(&peer);
+        token.extend_from_slice(&encrypted);
+        let identity = self.sessions.identity();
+        token.extend_from_slice(&self.crypto.sign(&identity, &token));
+        self.managed_channels[index] = channel;
+        Some(token)
     }
 
     // ── Private helpers ─────────────────────────────────────────────────────
@@ -2944,5 +3423,46 @@ mod wifi_link_tests {
         transcript[64] ^= 1;
         bob.revoke_peer(&alice.node_id());
         assert_eq!(bob.verify_wifi_link(&transcript, &proof), None);
+    }
+}
+
+#[cfg(test)]
+mod managed_channel_tests {
+    use super::*;
+    use rezvan_crypto::SodiumCryptoProvider;
+
+    #[test]
+    fn owner_grant_rotation_and_revocation() {
+        let mut owner = MeshEngine::new(&[21; 32], Box::new(SodiumCryptoProvider));
+        let mut member = MeshEngine::new(&[22; 32], Box::new(SodiumCryptoProvider));
+        let owner_id = owner.node_id();
+        let member_id = member.node_id();
+        assert!(member.register_peer_keys(&owner_id, &owner.key_bundle()));
+        assert!(owner.register_peer_keys(&member_id, &member.key_bundle()));
+        let id = owner
+            .managed_channel_control(1, br#"{"name":"test","description":"","private":true}"#)
+            .unwrap();
+        let mut target = id.clone();
+        target.extend_from_slice(&member_id);
+        let token = owner.managed_channel_control(2, &target).unwrap();
+        let mut accept = owner_id.to_vec();
+        accept.extend_from_slice(&token);
+        assert_eq!(member.managed_channel_control(4, &accept), Some(id.clone()));
+        let channel_id = u32::from_be_bytes(id.try_into().unwrap());
+        let actions = owner.send_channel_message(channel_id, b"authorized");
+        let Action::SendBlePacket { data, .. } = &actions[0] else {
+            panic!("packet");
+        };
+        assert_eq!(
+            member.process_incoming(data, -60, 1).0.unwrap().content,
+            b"authorized"
+        );
+        assert!(owner.managed_channel_control(3, &target).is_some());
+        assert!(member.managed_channel_control(2, &target).is_none());
+        let actions = owner.send_channel_message(channel_id, b"new epoch");
+        let Action::SendBlePacket { data, .. } = &actions[0] else {
+            panic!("packet");
+        };
+        assert!(member.process_incoming(data, -60, 2).0.is_none());
     }
 }
