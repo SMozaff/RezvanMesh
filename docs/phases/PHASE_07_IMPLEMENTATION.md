@@ -41,11 +41,11 @@
 
 - Direct chat opens an explicit in-memory thumbnail of a complete, digest-verified JPEG. Decode is off the UI thread, bounded by encoded size and image dimensions; no plaintext thumbnail file is written. Incomplete transfers cannot be previewed.
 
-## Gate review (2026-12-18)
+## Gate decision (2026-12-19)
 
 - Owner decision: narrow Phase 07-only deferral of physical-device failure and reliability qualification due to unavailable dedicated lab devices. No physical test is removed or deemed passed. Production release remains blocked on every mandatory physical qualification, reliability threshold, soak, latency/energy measurement and independent security review.
-- Software gate remains under review pending the final Android build and evidence. Phase 08 implementation is not authorized by this record alone.
+- Final Phase 07 implementation merged in PR #39. Both its PR and merged-main CI runs passed. See [Phase 07 closure](PHASE_07_CLOSURE.md) for the scoped PASS, evidence, remaining release obligations and limitations.
 
-## Not complete
+## Release qualification and scope limitations
 
-Physical voice capture/playback qualification and format validation, larger-than-512-KiB transfer support, independent verification and hardware qualification remain open. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.
+Physical voice capture/playback qualification and format validation, independent verification and hardware qualification remain open. Bounded attachments support at most 512 KiB, not arbitrary-sized files. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.
