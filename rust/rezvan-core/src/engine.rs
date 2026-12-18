@@ -1346,6 +1346,16 @@ impl MeshEngine {
                                         {
                                             return (None, Vec::new());
                                         }
+                                        if matches!(
+                                            envelope.message_kind,
+                                            rezvan_common::DIRECT_KIND_MANIFEST
+                                                | rezvan_common::DIRECT_KIND_CHUNK
+                                        ) && !self
+                                            .sessions
+                                            .supports_multipart_media(&header.originator)
+                                        {
+                                            return (None, Vec::new());
+                                        }
                                         (
                                             Some(envelope.message_id),
                                             envelope.created_at_ms,
@@ -1797,6 +1807,13 @@ impl MeshEngine {
                 || !self.sessions.supports_message_id_ack(recipient)
                 || !self.sessions.supports_signed_direct(recipient)
                 || !self.sessions.supports_signed_direct(&next_hop))
+        {
+            return Vec::new();
+        }
+        if matches!(
+            message_kind,
+            rezvan_common::DIRECT_KIND_MANIFEST | rezvan_common::DIRECT_KIND_CHUNK
+        ) && !self.sessions.supports_multipart_media(recipient)
         {
             return Vec::new();
         }

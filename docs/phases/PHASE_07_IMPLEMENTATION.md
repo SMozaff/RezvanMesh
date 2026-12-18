@@ -15,6 +15,14 @@
 - Storage is capped at 2048 media rows globally and 128 per peer; existing receipt capacity and outbound count gates also apply. No automatic eviction and no remote-supplied path. Explicit user export is via the Storage Access Framework.
 - Direct chat has experimental small-file selection and export; voice kind has a repository API but recording/playback are not enabled. Older peers remain compatible for text. Direct-text history backup excludes media bodies but retains replay tombstones.
 
+## Increment 3: resumable multipart transfers
+
+- Capability bit 8 and reliable kinds 10/11 add manifest/chunk transport without downgrading to single-object or text peers. Manifest payload commits a random 16-byte transfer ID, media kind, exact byte size and SHA-256. Chunk payload commits transfer ID, zero-based index and bytes; protocol chunk ID is the first 16 bytes of SHA-256 over fixed domain, transfer ID and big-endian index.
+- 512 KiB maximum object, 8174-byte data chunks (65 chunks maximum). The outgoing manifest and all chunks are inserted atomically. Chunks become eligible only after the manifest receipt. Each part uses existing retries; received chunks are never retransmitted deliberately. Process restart resumes pending parts from Room.
+- Receiver reserves every expected row and receipt slot atomically with manifest receipt; chunks cannot create arbitrary rows. Last missing chunk is not acknowledged unless ordered reassembly matches whole-file digest. Export verifies again. Per-peer/global capacity includes placeholders; deletion does not remove replay receipts.
+- Direct chat aggregates chunk delivery status and provides transfer-wide retry/cancel and explicit export. Cancellation stops local pending retries, not already queued radio packets or remote deletion. Multipart automatic time-based cleanup is deliberately deferred to keep group integrity; deleting a conversation releases storage.
+- Image picker accepts compressed sources up to 8 MiB and creates bounded, downsampled JPEG up to 512 KiB with source metadata removed. Original orientation/alpha/animation are not preserved. Media remains encrypted in Room; only explicit export writes outside it.
+
 ## Not complete
 
-Voice capture/playback, bounded multi-packet resumable attachments, image compression/private storage, contact QR and history retention integration remain open. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.
+Voice capture/playback and format validation, larger-than-512-KiB transfer support, contact QR and history retention integration remain open. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.

@@ -3,7 +3,9 @@ package com.rezvani.mesh.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Image
 import com.rezvani.mesh.data.repositories.DirectMedia
+import com.rezvani.mesh.data.repositories.MultipartTransfer
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -42,7 +44,9 @@ fun ChatDetailScreen(
     onNavigateBack: () -> Unit,
     viewModel: ChatDetailViewModel = viewModel()
 ) {
-    val messages by viewModel.messages.collectAsState(initial = emptyList())
+    val allRows by viewModel.messages.collectAsState(initial = emptyList())
+    val messages = remember(allRows) { allRows.filter { it.type != MultipartTransfer.CHUNK } }
+    val chunkGroups = remember(allRows) { allRows.filter { it.type == MultipartTransfer.CHUNK }.groupBy { it.senderId to it.content.take(32) } }
     val isSending by viewModel.isSending.collectAsState()
     val sendError by viewModel.sendError.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -52,6 +56,9 @@ fun ChatDetailScreen(
     var pendingSave by remember { mutableStateOf<MessageEntity?>(null) }
     val attachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.sendAttachment(conversationId, uri)
+    }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.sendAttachment(conversationId, uri, compressImage = true)
     }
     val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val message = pendingSave
@@ -149,7 +156,10 @@ fun ChatDetailScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     IconButton(enabled = !isSending, onClick = { attachmentPicker.launch(arrayOf("*/*")) }) {
-                        Icon(Icons.Default.AttachFile, contentDescription = "Attach small file (up to 8 KiB)")
+                        Icon(Icons.Default.AttachFile, contentDescription = "Attach file (up to 512 KiB)")
+                    }
+                    IconButton(enabled = !isSending, onClick = { imagePicker.launch(arrayOf("image/*")) }) {
+                        Icon(Icons.Default.Image, contentDescription = "Compress and attach image")
                     }
                     OutlinedTextField(
                         value = messageText,
@@ -202,6 +212,18 @@ fun ChatDetailScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     items(messages, key = { it.id }) { message ->
+                        val transfer = if (message.type == MultipartTransfer.MANIFEST) {
+                            MultipartTransfer.manifestFromStored(message.content)?.let { manifest ->
+                                val chunks = chunkGroups[message.senderId to manifest.id].orEmpty()
+                                val received = if (message.isOutgoing) chunks.count { it.remoteReceivedAtMs != null }
+                                    else chunks.count { MultipartTransfer.chunkFromStored(it.content) != null }
+                                val parts = listOf(message) + chunks
+                                TransferProgress(received, manifest.count,
+                                    parts.any { it.status in listOf(MessageStatus.FAILED, MessageStatus.EXPIRED) },
+                                    parts.any { it.status == MessageStatus.CANCELLED },
+                                    message.isOutgoing && parts.any { it.status in listOf(MessageStatus.QUEUED, MessageStatus.LOCAL_TRANSPORT_ACCEPTED) })
+                            }
+                        } else null
                         MessageBubble(
                             message = message,
                             onRetry = if (!isSending) {
@@ -210,10 +232,17 @@ fun ChatDetailScreen(
                                 null
                             },
                             onCancel = { viewModel.cancelMessage(message) },
-                            onSaveMedia = if (DirectMedia.isMedia(message.type)) {
+                            transfer = transfer,
+                            onSaveMedia = if (DirectMedia.isMedia(message.type) &&
+                                (message.type != MultipartTransfer.MANIFEST || message.isOutgoing || transfer?.complete == true)) {
                                 {
                                     pendingSave = message
-                                    savePicker.launch(if (message.type == DirectMedia.VOICE) "voice.m4a" else "attachment.bin")
+                                    val mediaKind = MultipartTransfer.manifestFromStored(message.content)?.mediaKind
+                                    savePicker.launch(when {
+                                        message.type == DirectMedia.VOICE || mediaKind == MultipartTransfer.VOICE -> "voice.m4a"
+                                        mediaKind == MultipartTransfer.IMAGE -> "image.jpg"
+                                        else -> "attachment.bin"
+                                    })
                                 }
                             } else null
                         )
@@ -224,12 +253,17 @@ fun ChatDetailScreen(
     }
 }
 
+data class TransferProgress(val received: Int, val total: Int, val failed: Boolean, val cancelled: Boolean, val active: Boolean) {
+    val complete: Boolean get() = received == total && total > 0
+}
+
 @Composable
 fun MessageBubble(
     message: MessageEntity,
     onRetry: (() -> Unit)? = null,
     onCancel: (() -> Unit)? = null,
-    onSaveMedia: (() -> Unit)? = null
+    onSaveMedia: (() -> Unit)? = null,
+    transfer: TransferProgress? = null
 ) {
     val isOutgoing = message.isOutgoing
     val dateFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -260,6 +294,22 @@ fun MessageBubble(
                     else
                         MaterialTheme.colorScheme.onSecondaryContainer
                 )
+                if (transfer != null) {
+                    LinearProgressIndicator(
+                        progress = { transfer.received.toFloat() / transfer.total.coerceAtLeast(1) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(when {
+                        transfer.complete -> if (isOutgoing) "File received" else "File verified"
+                        transfer.cancelled -> "Transfer cancelled locally"
+                        transfer.failed -> "Transfer interrupted"
+                        else -> "${transfer.received}/${transfer.total} chunks"
+                    }, style = MaterialTheme.typography.labelSmall)
+                    Row {
+                        if (transfer.active && onCancel != null) TextButton(onClick = onCancel) { Text("Cancel") }
+                        if (transfer.failed && !transfer.cancelled && onRetry != null) TextButton(onClick = onRetry) { Text("Retry") }
+                    }
+                }
                 if (onSaveMedia != null) {
                     TextButton(onClick = onSaveMedia) { Text("Save file") }
                 }
@@ -277,7 +327,7 @@ fun MessageBubble(
                         else
                             MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f)
                     )
-                    if (isOutgoing) {
+                    if (isOutgoing && transfer == null) {
                         Spacer(modifier = Modifier.width(4.dp))
                         MessageStatusIndicator(status = message.status)
                         if (message.deliveryManaged && message.status in listOf(MessageStatus.QUEUED, MessageStatus.LOCAL_TRANSPORT_ACCEPTED) && onCancel != null) {

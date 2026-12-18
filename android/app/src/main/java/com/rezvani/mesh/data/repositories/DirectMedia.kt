@@ -15,10 +15,12 @@ object DirectMedia {
     private val MAGIC = byteArrayOf(82, 90, 77, 49)
     private const val MAX_STORED_CHARS = ((HEADER + MAX_PAYLOAD_BYTES + 2) / 3) * 4
 
-    fun isMedia(kind: Int): Boolean = kind == VOICE || kind == ATTACHMENT
+    fun isMedia(kind: Int): Boolean = kind == VOICE || kind == ATTACHMENT || MultipartTransfer.isPart(kind)
     private fun format(kind: Int): Byte = when (kind) {
         VOICE -> 1
         ATTACHMENT -> 2
+        MultipartTransfer.MANIFEST -> 3
+        MultipartTransfer.CHUNK -> 4
         else -> error("Invalid media type")
     }
 
@@ -27,7 +29,7 @@ object DirectMedia {
         val wire = ByteBuffer.allocate(HEADER + payload.size)
             .put(MAGIC).put(format(kind)).putInt(payload.size)
             .put(MessageDigest.getInstance("SHA-256").digest(payload)).put(payload).array()
-        return Base64.getEncoder().encodeToString(wire)
+        return toStored(kind, wire) ?: error("Invalid media payload")
     }
 
     fun payload(kind: Int, wire: ByteArray): ByteArray? {
@@ -37,11 +39,17 @@ object DirectMedia {
         if (!magic.contentEquals(MAGIC) || buf.get() != format(kind) || buf.int != wire.size - HEADER) return null
         val digest = ByteArray(32).also { buf.get(it) }
         val payload = ByteArray(buf.remaining()).also { buf.get(it) }
-        return payload.takeIf { MessageDigest.isEqual(digest, MessageDigest.getInstance("SHA-256").digest(it)) }
+        return payload.takeIf {
+            MessageDigest.isEqual(digest, MessageDigest.getInstance("SHA-256").digest(it)) &&
+                (!MultipartTransfer.isPart(kind) || MultipartTransfer.validPayload(kind, it))
+        }
     }
 
-    fun toStored(kind: Int, wire: ByteArray): String? =
-        if (payload(kind, wire) != null) Base64.getEncoder().encodeToString(wire) else null
+    fun toStored(kind: Int, wire: ByteArray): String? {
+        val bytes = payload(kind, wire) ?: return null
+        val encoded = Base64.getEncoder().encodeToString(wire)
+        return if (MultipartTransfer.isPart(kind)) MultipartTransfer.transferId(bytes) + ":" + encoded else encoded
+    }
 
     /** Validate historic and retry rows too, not only new inserts. */
     fun toWire(kind: Int, stored: String): ByteArray? {
@@ -51,8 +59,13 @@ object DirectMedia {
                 it.size in 1..MessageRepository.MAX_DIRECT_TEXT_BYTES && String(it, Charsets.UTF_8) == stored
             }
         }
-        if (!isMedia(kind) || stored.length > MAX_STORED_CHARS) return null
-        val bytes = runCatching { Base64.getDecoder().decode(stored) }.getOrNull() ?: return null
+        if (!isMedia(kind) || stored.length > MAX_STORED_CHARS + 33) return null
+        val encoded = if (MultipartTransfer.isPart(kind)) {
+            if (stored.length <= 33 || stored[32] != ':') return null
+            stored.substring(33)
+        } else stored
+        if (encoded.length > MAX_STORED_CHARS) return null
+        val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrNull() ?: return null
         return bytes.takeIf { toStored(kind, it) == stored }
     }
 
@@ -63,8 +76,9 @@ object DirectMedia {
         return hash.digest(wire).joinToString("") { "%02x".format(it) }
     }
 
-    fun readBounded(input: InputStream): ByteArray {
-        val bytes = ByteArray(MAX_PAYLOAD_BYTES + 1)
+    fun readBounded(input: InputStream, limit: Int = MAX_PAYLOAD_BYTES): ByteArray {
+        require(limit in 1..MultipartTransfer.MAX_BYTES)
+        val bytes = ByteArray(limit + 1)
         var used = 0
         while (used < bytes.size) {
             val n = input.read(bytes, used, bytes.size - used)
@@ -72,11 +86,20 @@ object DirectMedia {
             if (n == 0) error("Attachment stream did not advance")
             used += n
         }
-        require(used in 1..MAX_PAYLOAD_BYTES) { "Attachment must be 1–8 KiB" }
+        require(used in 1..limit) { "File must contain 1–$limit bytes" }
         return bytes.copyOf(used)
     }
 
     fun label(kind: Int, stored: String): String {
+        if (kind == MultipartTransfer.MANIFEST) {
+            val manifest = MultipartTransfer.manifestFromStored(stored) ?: return "Unavailable transfer"
+            val label = when (manifest.mediaKind) {
+                MultipartTransfer.IMAGE -> "Image"
+                MultipartTransfer.VOICE -> "Voice clip"
+                else -> "File"
+            }
+            return "$label · ${manifest.size} bytes"
+        }
         val bytes = toWire(kind, stored)
         return if (bytes == null || !isMedia(kind)) "Unavailable media"
         else "${if (kind == VOICE) "Voice clip" else "Attachment"} · ${bytes.size - HEADER} bytes"

@@ -18,7 +18,8 @@ const MAX_PEER_KEYS: usize = 512;
 const MAX_KEY_BUNDLE_BYTES: usize = 256;
 
 use rezvan_common::{
-    NodeId, CAPABILITY_FORMAT_VERSION, CAP_DIRECT_MEDIA, CAP_MESSAGE_ID_AND_ACK, CAP_SIGNED_DIRECT,
+    NodeId, CAPABILITY_FORMAT_VERSION, CAP_DIRECT_MEDIA, CAP_MESSAGE_ID_AND_ACK,
+    CAP_MULTIPART_MEDIA, CAP_SIGNED_DIRECT,
 };
 use rezvan_crypto::{CryptoProvider, IdentityKeypair};
 use vodozemac::olm::{Account, OlmMessage, Session, SessionConfig};
@@ -447,7 +448,8 @@ impl SessionManager {
         // Optional, backward-compatible Gate 1 capability extension.
         out.push(CAPABILITY_FORMAT_VERSION);
         out.extend_from_slice(
-            &(CAP_MESSAGE_ID_AND_ACK | CAP_SIGNED_DIRECT | CAP_DIRECT_MEDIA).to_be_bytes(),
+            &(CAP_MESSAGE_ID_AND_ACK | CAP_SIGNED_DIRECT | CAP_DIRECT_MEDIA | CAP_MULTIPART_MEDIA)
+                .to_be_bytes(),
         );
         out
     }
@@ -564,6 +566,12 @@ impl SessionManager {
         self.peer_keys
             .get(peer)
             .is_some_and(|keys| keys.capabilities & CAP_DIRECT_MEDIA != 0)
+    }
+
+    pub fn supports_multipart_media(&self, peer: &NodeId) -> bool {
+        self.peer_keys
+            .get(peer)
+            .is_some_and(|keys| keys.capabilities & CAP_MULTIPART_MEDIA != 0)
     }
 
     // --- message encryption -------------------------------------------------
@@ -1055,7 +1063,7 @@ mod tests {
         assert_eq!(bundle1[164], CAPABILITY_FORMAT_VERSION);
         assert_eq!(
             u32::from_be_bytes(bundle1[165..169].try_into().unwrap()),
-            CAP_MESSAGE_ID_AND_ACK | CAP_SIGNED_DIRECT | CAP_DIRECT_MEDIA
+            CAP_MESSAGE_ID_AND_ACK | CAP_SIGNED_DIRECT | CAP_DIRECT_MEDIA | CAP_MULTIPART_MEDIA
         );
         // Olm identity key (bytes 0..32) and mesh identity keys (64..128)
         // must stay the same across calls -- only the OTK (32..64) rotates.

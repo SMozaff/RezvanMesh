@@ -38,7 +38,7 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
 
     fun getLastMessage(conversationId: String): Flow<MessageEntity?> =
         messageDao.getMessagesForConversation(conversationId).map { messages ->
-            messages.maxByOrNull { it.timestamp }
+            messages.filter { it.type != MultipartTransfer.CHUNK }.maxByOrNull { it.timestamp }
         }
 
     fun getUnreadCount(conversationId: String): Flow<Int> =
@@ -82,9 +82,10 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         localNodeId: String,
         kind: Int,
         bytes: ByteArray
-    ): MessageEntity = insertDirectMessage(
-        recipientNodeId, recipientNodeId, DirectMedia.encode(kind, bytes), localNodeId, kind
-    )
+    ): MessageEntity {
+        require(kind == DirectMedia.VOICE || kind == DirectMedia.ATTACHMENT)
+        return insertDirectMessage(recipientNodeId, recipientNodeId, DirectMedia.encode(kind, bytes), localNodeId, kind)
+    }
 
     private suspend fun insertDirectMessage(
         conversationId: String,
@@ -123,8 +124,119 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         message
     }
 
-    private suspend fun mediaCapacityAvailable(peer: String): Boolean =
-        messageDao.mediaCount() < MAX_MEDIA_ROWS && messageDao.mediaCountForPeer(peer) < MAX_MEDIA_PER_PEER
+    private suspend fun mediaCapacityAvailable(peer: String, additional: Int = 1): Boolean =
+        messageDao.mediaCount() + additional <= MAX_MEDIA_ROWS &&
+            messageDao.mediaCountForPeer(peer) + additional <= MAX_MEDIA_PER_PEER
+
+    /** All outgoing rows commit together before the service can see any part. */
+    suspend fun insertMultipart(recipient: String, owner: String, mediaKind: Int, bytes: ByteArray): MessageEntity =
+        database.withTransaction {
+            require(isNodeId(owner) && isNodeId(recipient) && owner != recipient)
+            val transferId = ProtocolMessageId.generateHex()
+            val manifestPayload = MultipartTransfer.manifest(transferId, mediaKind, bytes)
+            val manifest = MultipartTransfer.parseManifest(manifestPayload)!!
+            val slots = manifest.count + 1
+            check(mediaCapacityAvailable(recipient, slots)) { "Media storage capacity reached; delete old media first" }
+            check(messageDao.pendingCount(owner) + slots <= MAX_PENDING_DIRECT) { "Outbound queue is full" }
+            val now = System.currentTimeMillis()
+            fun row(kind: Int, id: String, payload: ByteArray) = MessageEntity(
+                id = UUID.randomUUID().toString(), conversationId = recipient, senderId = owner,
+                timestamp = now, type = kind, content = DirectMedia.encode(kind, payload),
+                isOutgoing = true, status = MessageStatus.QUEUED, protocolMessageId = id,
+                recipientNodeId = recipient, deliveryManaged = true, retryStartedAtMs = now
+            )
+            val root = row(MultipartTransfer.MANIFEST, transferId, manifestPayload)
+            val rows = (0 until manifest.count).map { index ->
+                val start = index * MultipartTransfer.CHUNK_BYTES
+                row(MultipartTransfer.CHUNK, MultipartTransfer.chunkId(transferId, index),
+                    MultipartTransfer.chunk(manifest, index, bytes.copyOfRange(start, start + manifest.expectedBytes(index))))
+            }
+            messageDao.insertAll(listOf(root) + rows)
+            root
+        }
+
+    private suspend fun receiptCapacityAvailable(sender: String, additional: Int): Boolean =
+        messageDao.receiptCount() + messageDao.reservedReceipts() + additional <= MAX_RECEIPTS &&
+            messageDao.receiptCountForSender(sender) + messageDao.reservedReceiptsForSender(sender) + additional <= MAX_RECEIPTS_PER_SENDER
+
+    private suspend fun admitManifest(sender: String, id: String, timestamp: Long, content: String, digest: String): InboundDirectMessageResult {
+        val reject = InboundDirectMessageResult(false, "", false)
+        val manifest = MultipartTransfer.manifestFromStored(content) ?: return reject
+        if (id != manifest.id || !mediaCapacityAvailable(sender, manifest.count + 1) ||
+            !receiptCapacityAvailable(sender, manifest.count + 1)) return reject
+        if (messageDao.findBySenderAndProtocolMessageId(sender, id) != null) return reject
+        val chunks = (0 until manifest.count).map { index ->
+            val chunkId = MultipartTransfer.chunkId(id, index)
+            if (messageDao.findBySenderAndProtocolMessageId(sender, chunkId) != null ||
+                messageDao.findReceipt(sender, chunkId) != null) return reject
+            MessageEntity(
+                id = UUID.randomUUID().toString(), conversationId = sender, senderId = sender,
+                timestamp = timestamp, type = MultipartTransfer.CHUNK, content = "$id:pending",
+                isOutgoing = false, status = MessageStatus.QUEUED, protocolMessageId = chunkId
+            )
+        }
+        val root = MessageEntity(
+            id = UUID.randomUUID().toString(), conversationId = sender, senderId = sender,
+            timestamp = timestamp, type = MultipartTransfer.MANIFEST, content = content,
+            isOutgoing = false, status = MessageStatus.REMOTE_RECEIVED, protocolMessageId = id
+        )
+        messageDao.insertAll(listOf(root) + chunks)
+        messageDao.insertReceipt(DirectReceiptEntity(sender, id, root.id, timestamp, digest))
+        return InboundDirectMessageResult(true, root.id, true)
+    }
+
+    private suspend fun admitChunk(sender: String, id: String, timestamp: Long, content: String, digest: String): InboundDirectMessageResult {
+        val reject = InboundDirectMessageResult(false, "", false)
+        val chunk = MultipartTransfer.chunkFromStored(content) ?: return reject
+        val root = messageDao.findBySenderAndProtocolMessageId(sender, chunk.id) ?: return reject
+        if (root.isOutgoing || root.type != MultipartTransfer.MANIFEST || root.timestamp != timestamp) return reject
+        val manifest = MultipartTransfer.manifestFromStored(root.content) ?: return reject
+        if (chunk.index !in 0 until manifest.count || id != MultipartTransfer.chunkId(chunk.id, chunk.index) ||
+            chunk.bytes.size != manifest.expectedBytes(chunk.index)) return reject
+        val slot = messageDao.findBySenderAndProtocolMessageId(sender, id) ?: return reject
+        if (slot.isOutgoing || slot.type != MultipartTransfer.CHUNK || slot.timestamp != timestamp ||
+            slot.content != "${chunk.id}:pending") return reject
+        val rows = messageDao.transferChunks(sender, chunk.id)
+        if (rows.size != manifest.count || rows.any { it.isOutgoing }) return reject
+        val parts = rows.mapNotNull { if (it.id == slot.id) chunk else MultipartTransfer.chunkFromStored(it.content) }
+        // Only the last missing chunk can complete the object. Never issue its
+        // receipt if the full manifest digest or chunk ordering disagrees.
+        if (parts.size == manifest.count && MultipartTransfer.verify(manifest, parts) == null) return reject
+        if (!receiptCapacityAvailable(sender, 0) || messageDao.receiptCount() >= MAX_RECEIPTS ||
+            messageDao.receiptCountForSender(sender) >= MAX_RECEIPTS_PER_SENDER) return reject
+        messageDao.update(slot.copy(content = content, status = MessageStatus.REMOTE_RECEIVED))
+        messageDao.insertReceipt(DirectReceiptEntity(sender, id, slot.id, timestamp, digest))
+        return InboundDirectMessageResult(true, slot.id, true)
+    }
+
+    /** Explicit export from the encrypted committed rows, never from a remote path. */
+    suspend fun completedMultipart(root: MessageEntity): ByteArray = database.withTransaction {
+        val current = messageDao.findById(root.id) ?: error("Transfer no longer exists")
+        val manifest = MultipartTransfer.manifestFromStored(current.content) ?: error("Invalid manifest")
+        require(current.type == MultipartTransfer.MANIFEST && current.protocolMessageId == manifest.id)
+        val rows = messageDao.transferChunks(current.senderId, manifest.id)
+        val parts = rows.mapNotNull { MultipartTransfer.chunkFromStored(it.content) }
+        MultipartTransfer.verify(manifest, parts) ?: error("Transfer is incomplete or invalid")
+    }
+
+    suspend fun cancelMultipart(root: MessageEntity, owner: String) = database.withTransaction {
+        val current = messageDao.findById(root.id) ?: return@withTransaction
+        if (!current.isOutgoing || current.senderId != owner || current.type != MultipartTransfer.MANIFEST) return@withTransaction
+        val id = current.protocolMessageId ?: return@withTransaction
+        (listOf(current) + messageDao.transferChunks(owner, id)).forEach { messageDao.cancelDirect(it.id, owner) }
+    }
+
+    suspend fun retryMultipart(root: MessageEntity, owner: String): Boolean = database.withTransaction {
+        val current = messageDao.findById(root.id) ?: return@withTransaction false
+        if (!current.isOutgoing || current.senderId != owner || current.type != MultipartTransfer.MANIFEST) return@withTransaction false
+        val id = current.protocolMessageId ?: return@withTransaction false
+        val rows = (listOf(current) + messageDao.transferChunks(owner, id)).filter {
+            it.status in listOf(MessageStatus.FAILED, MessageStatus.EXPIRED) && it.remoteReceivedAtMs == null
+        }
+        if (rows.isEmpty() || messageDao.pendingCount(owner) + rows.size > MAX_PENDING_DIRECT) return@withTransaction false
+        rows.forEach { check(messageDao.retryDirect(it.id, owner, System.currentTimeMillis()) == 1) }
+        true
+    }
 
     /** Single service worker claims a bounded batch before making any native call. */
     suspend fun dueDirect(owner: String, now: Long, limit: Int): List<MessageEntity> =
@@ -188,10 +300,10 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             if (matches && receipt.bodyHash == null) messageDao.updateReceipt(receipt.copy(bodyHash = digest))
             return@withTransaction InboundDirectMessageResult(false, receipt.localMessageId, matches)
         }
-        // Never evict replay tombstones to make room. Fail closed even
-        // for legacy visible rows until a replay-safe receipt can be stored.
-        if (messageDao.receiptCount() >= MAX_RECEIPTS ||
-            messageDao.receiptCountForSender(senderId) >= MAX_RECEIPTS_PER_SENDER) {
+        if (kind == MultipartTransfer.MANIFEST) return@withTransaction admitManifest(senderId, protocolMessageId, timestamp, content, digest)
+        if (kind == MultipartTransfer.CHUNK) return@withTransaction admitChunk(senderId, protocolMessageId, timestamp, content, digest)
+        // Reserve receipt capacity for all admitted manifest placeholders.
+        if (!receiptCapacityAvailable(senderId, 1)) {
             return@withTransaction InboundDirectMessageResult(false, "", false)
         }
         val existing = messageDao.findBySenderAndProtocolMessageId(senderId, protocolMessageId)
@@ -242,10 +354,10 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         check(local.size <= MAX_RECEIPTS) { "Local receipt ledger exceeds capacity" }
         val byKey = local.associateBy { it.senderId to it.protocolMessageId }
         val added = snapshot.receipts.filter { (it.senderId to it.protocolMessageId) !in byKey }
-        check(local.size + added.size <= MAX_RECEIPTS) { "Receipt ledger capacity exceeded" }
+        check(local.size + added.size + messageDao.reservedReceipts() <= MAX_RECEIPTS) { "Receipt ledger capacity exceeded" }
         val senderCounts = local.groupingBy { it.senderId }.eachCount()
         added.groupingBy { it.senderId }.eachCount().forEach { (sender, count) ->
-            check((senderCounts[sender] ?: 0) + count <= MAX_RECEIPTS_PER_SENDER) {
+            check((senderCounts[sender] ?: 0) + count + messageDao.reservedReceiptsForSender(sender) <= MAX_RECEIPTS_PER_SENDER) {
                 "Sender receipt capacity exceeded"
             }
         }
@@ -395,7 +507,13 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         messageDao.markAllAsRead(conversationId)
     }
 
-    suspend fun deleteMessage(messageId: String) {
+    suspend fun deleteMessage(messageId: String) = database.withTransaction {
+        val row = messageDao.findById(messageId) ?: return@withTransaction
+        if (row.type == MultipartTransfer.CHUNK) return@withTransaction
+        if (row.type == MultipartTransfer.MANIFEST) {
+            val id = row.protocolMessageId ?: return@withTransaction
+            messageDao.transferChunks(row.senderId, id).forEach { messageDao.deleteById(it.id) }
+        }
         messageDao.deleteById(messageId)
     }
 

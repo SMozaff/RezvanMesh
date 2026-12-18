@@ -5,6 +5,8 @@ package com.rezvani.mesh.ui.viewmodel
 import android.app.Application
 import android.net.Uri
 import com.rezvani.mesh.data.repositories.DirectMedia
+import com.rezvani.mesh.data.repositories.MultipartTransfer
+import com.rezvani.mesh.data.repositories.ImagePreparation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.lifecycle.AndroidViewModel
@@ -113,7 +115,7 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun sendAttachment(conversationId: String, uri: Uri) {
+    fun sendAttachment(conversationId: String, uri: Uri, compressImage: Boolean = false) {
         viewModelScope.launch {
             if (_isSending.value) return@launch
             _isSending.value = true
@@ -122,11 +124,18 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
                 val owner = MeshServiceConnection.ownNodeId.value?.joinToString("") { "%02x".format(it) }
                     ?: error("Start the mesh service to establish your local identity.")
                 val bytes = withContext(Dispatchers.IO) {
-                    val stream = getApplication<Application>().contentResolver.openInputStream(uri)
-                        ?: error("Cannot open attachment")
-                    stream.use { DirectMedia.readBounded(it) }
+                    val resolver = getApplication<Application>().contentResolver
+                    if (compressImage) ImagePreparation.compress(resolver, uri)
+                    else {
+                        val stream = resolver.openInputStream(uri) ?: error("Cannot open attachment")
+                        stream.use { DirectMedia.readBounded(it, MultipartTransfer.MAX_BYTES) }
+                    }
                 }
-                messageRepo.insertDirectMediaMessage(conversationId.lowercase(), owner, DirectMedia.ATTACHMENT, bytes)
+                if (!compressImage && bytes.size <= DirectMedia.MAX_PAYLOAD_BYTES) {
+                    messageRepo.insertDirectMediaMessage(conversationId.lowercase(), owner, DirectMedia.ATTACHMENT, bytes)
+                } else {
+                    messageRepo.insertMultipart(conversationId.lowercase(), owner, if (compressImage) MultipartTransfer.IMAGE else MultipartTransfer.FILE, bytes)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -142,8 +151,12 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    val wire = DirectMedia.toWire(message.type, message.content) ?: error("Invalid stored media")
-                    val payload = DirectMedia.payload(message.type, wire) ?: error("Invalid stored media")
+                    val payload = if (message.type == MultipartTransfer.MANIFEST) {
+                        messageRepo.completedMultipart(message)
+                    } else {
+                        val wire = DirectMedia.toWire(message.type, message.content) ?: error("Invalid stored media")
+                        DirectMedia.payload(message.type, wire) ?: error("Invalid stored media")
+                    }
                     val stream = getApplication<Application>().contentResolver.openOutputStream(uri, "w")
                         ?: error("Cannot open destination")
                     stream.use { it.write(payload); it.flush() }
@@ -161,7 +174,8 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 val owner = MeshServiceConnection.ownNodeId.value?.joinToString("") { "%02x".format(it) }
                     ?: return@launch
-                messageRepo.cancelDirect(message.id, owner)
+                if (message.type == MultipartTransfer.MANIFEST) messageRepo.cancelMultipart(message, owner)
+                else messageRepo.cancelDirect(message.id, owner)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -171,7 +185,7 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun retryMessage(message: MessageEntity) {
-        if (!message.isOutgoing || message.status !in listOf(MessageStatus.FAILED, MessageStatus.EXPIRED)) return
+        if (!message.isOutgoing || (message.type != MultipartTransfer.MANIFEST && message.status !in listOf(MessageStatus.FAILED, MessageStatus.EXPIRED))) return
         viewModelScope.launch {
             if (_isSending.value) return@launch
             _isSending.value = true
@@ -179,7 +193,9 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 val owner = MeshServiceConnection.ownNodeId.value?.joinToString("") { "%02x".format(it) }
                     ?: throw IllegalStateException("Start the mesh service to establish your local identity.")
-                if (!messageRepo.retryDirect(message.id, owner)) {
+                val retried = if (message.type == MultipartTransfer.MANIFEST) messageRepo.retryMultipart(message, owner)
+                    else messageRepo.retryDirect(message.id, owner)
+                if (!retried) {
                     _sendError.value = "Message is not retryable or the outbound queue is full."
                 }
             } catch (e: CancellationException) {
