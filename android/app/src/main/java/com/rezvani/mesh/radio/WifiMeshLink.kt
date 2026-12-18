@@ -28,6 +28,8 @@ internal class WifiMeshLink(
     @Volatile var nodeHex: String? = null
         private set
     @Volatile private var rate: Long? = null
+    @Volatile var setupMillis: Long? = null
+        private set
     val isReady: Boolean get() = !closed && nodeHex != null
     val queuedBytes: Int get() = synchronized(lock) { bytes }
     val throughput: Long? get() = rate
@@ -38,6 +40,7 @@ internal class WifiMeshLink(
 
     private fun readLoop() {
         try {
+            val setupStart = System.nanoTime()
             socket.tcpNoDelay = true
             val deadline = watchdog.schedule({ close() }, 10, TimeUnit.SECONDS)
             val peer: ByteArray
@@ -67,6 +70,7 @@ internal class WifiMeshLink(
             }
             if (peer.size != 8 || closed) return
             val hex = peer.joinToString("") { "%02x".format(it) }
+            setupMillis = (System.nanoTime() - setupStart) / 1_000_000L
             nodeHex = hex
             if (!onReady(this, hex) || closed) return
             Thread({ writeLoop() }, "Rezvan-Wifi-write").apply { isDaemon = true; start() }
@@ -100,12 +104,30 @@ internal class WifiMeshLink(
 
     private fun writeLoop() {
         try {
+            var windowStart = System.nanoTime()
+            var windowPackets = 0
+            var windowBytes = 0
             while (true) {
                 val packet = synchronized(lock) {
                     while (!closed && queue.isEmpty()) lock.wait()
                     if (closed) return
                     queue.first
                 }
+                // Half the receiver budget per local one-second window, so
+                // two adjacent windows still fit the receive cap.
+                while (!closed) {
+                    val elapsed = System.nanoTime() - windowStart
+                    if (elapsed >= 1_000_000_000L) {
+                        windowStart = System.nanoTime()
+                        windowPackets = 0
+                        windowBytes = 0
+                    }
+                    if (windowPackets < 32 && packet.size <= 524288 - windowBytes) break
+                    Thread.sleep(((1_000_000_000L - elapsed) / 1_000_000L).coerceIn(1, 1000))
+                }
+                if (closed) return
+                windowPackets++
+                windowBytes += packet.size
                 val start = System.nanoTime()
                 // Socket SO_TIMEOUT applies only to reads; close the socket to
                 // interrupt a blocked write. Do not retry an ambiguous write.
