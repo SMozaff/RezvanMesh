@@ -71,6 +71,8 @@ object MeshCore {
     @JvmStatic external fun nativeBuildMessageReceivedAck(corePtr: Long, originalSender: ByteArray, messageId: ByteArray, createdAtMs: Long): ByteArray?
     @JvmStatic external fun nativeSendBroadcast(corePtr: Long, message: ByteArray): ByteArray?
     @JvmStatic external fun nativeGetKeyBundle(corePtr: Long): ByteArray?
+    @JvmStatic external fun nativeWifiLinkProof(corePtr: Long, transcript: ByteArray): ByteArray?
+    @JvmStatic external fun nativeVerifyWifiLink(corePtr: Long, transcript: ByteArray, proof: ByteArray): ByteArray?
     @JvmStatic external fun nativeGetNodeId(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeIdentityNodeId(seed: ByteArray): ByteArray?
     @JvmStatic external fun nativeGetRoutingSnapshot(corePtr: Long): ByteArray?
