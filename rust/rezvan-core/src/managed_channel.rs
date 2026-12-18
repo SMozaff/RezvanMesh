@@ -19,8 +19,11 @@ pub struct Metadata {
 
 impl Metadata {
     pub fn valid(&self) -> bool {
-        self.id > 0 && self.id <= i32::MAX as u32 && self.owner != [0; 8]
-            && !self.name.trim().is_empty() && self.name.len() <= 80
+        self.id > 0
+            && self.id <= i32::MAX as u32
+            && self.owner != [0; 8]
+            && !self.name.trim().is_empty()
+            && self.name.len() <= 80
             && self.description.len() <= 256
     }
 }
@@ -40,7 +43,11 @@ impl Channel {
         self.meta.valid()
             && self.members.len() <= MAX_MEMBERS
             && self.members.iter().all(|member| *member != [0; 8])
-            && self.members.iter().enumerate().all(|(i, member)| !self.members[..i].contains(member))
+            && self
+                .members
+                .iter()
+                .enumerate()
+                .all(|(i, member)| !self.members[..i].contains(member))
             && (self.key.is_none() || self.epoch > 0 && self.members.contains(&self.meta.owner))
     }
 
