@@ -52,6 +52,20 @@ interface MessageDao {
     @Query("SELECT * FROM direct_receipts WHERE senderId = :senderId AND protocolMessageId = :protocolId LIMIT 1")
     suspend fun findReceipt(senderId: String, protocolId: String): DirectReceiptEntity?
 
+    @Query("SELECT COUNT(*) FROM direct_receipts")
+    suspend fun receiptCount(): Int
+
+    @Query("SELECT COUNT(*) FROM direct_receipts WHERE senderId = :senderId")
+    suspend fun receiptCountForSender(senderId: String): Int
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM messages WHERE isOutgoing = 1 AND deliveryManaged = 1
+        AND senderId = :localNodeId AND recipientNodeId = :ackSenderId
+        AND protocolMessageId = :protocolMessageId AND remoteReceivedAtMs IS NOT NULL
+        AND remoteAckSenderId = :ackSenderId)
+    """)
+    suspend fun hasRemoteReceipt(protocolMessageId: String, ackSenderId: String, localNodeId: String): Boolean
+
     @Insert
     suspend fun insertReceipt(receipt: DirectReceiptEntity)
 

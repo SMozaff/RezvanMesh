@@ -20,6 +20,18 @@ pub struct RelayEntry {
     pub inserted_at: u64,
     pub due_at: u64,
     pub attempts: u8,
+    #[serde(default)]
+    pub expected_custody: Option<CustodyAttempt>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CustodyAttempt {
+    pub next_hop: NodeId,
+    pub wrapper_hash: [u8; 32],
+}
+
+pub fn wrapper_hash(wrapper: &[u8]) -> [u8; 32] {
+    rezvan_crypto::sha256_parts(&[b"rezvanmesh/custody/v1", wrapper])
 }
 
 impl RelayEntry {

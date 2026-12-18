@@ -69,6 +69,8 @@ pub struct PersistedEngineState {
     pub adv_sequence: u32,
     #[serde(default)]
     pub relay_queue: Vec<crate::relay_queue::RelayEntry>,
+    #[serde(default)]
+    pub room_events: Vec<crate::room_journal::RoomEvent>,
 }
 
 #[derive(Debug)]

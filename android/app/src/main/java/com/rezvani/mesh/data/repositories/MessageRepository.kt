@@ -25,6 +25,8 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
     companion object {
         const val MAX_DIRECT_TEXT_BYTES = 16 * 1024
         const val MAX_PENDING_DIRECT = 1024
+        const val MAX_RECEIPTS = 100_000
+        const val MAX_RECEIPTS_PER_SENDER = 10_000
         fun isNodeId(value: String): Boolean = value.matches(Regex("^[0-9a-f]{16}$")) && value != "0000000000000000"
     }
 
@@ -159,6 +161,12 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             if (matches && receipt.bodyHash == null) messageDao.updateReceipt(receipt.copy(bodyHash = digest))
             return@withTransaction InboundDirectMessageResult(false, receipt.localMessageId, matches)
         }
+        // Never evict replay tombstones to make room. Fail closed even
+        // for legacy visible rows until a replay-safe receipt can be stored.
+        if (messageDao.receiptCount() >= MAX_RECEIPTS ||
+            messageDao.receiptCountForSender(senderId) >= MAX_RECEIPTS_PER_SENDER) {
+            return@withTransaction InboundDirectMessageResult(false, "", false)
+        }
         val existing = messageDao.findBySenderAndProtocolMessageId(senderId, protocolMessageId)
         if (existing != null) {
             val matches = !existing.isOutgoing && existing.timestamp == timestamp && existing.content == content
@@ -258,13 +266,15 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         ackSenderId: String,
         localNodeId: String,
         receivedAtMs: Long = System.currentTimeMillis()
-    ): Boolean = messageDao.markRemoteReceived(
-        protocolMessageId = protocolMessageId,
-        ackSenderId = ackSenderId,
-        localNodeId = localNodeId,
-        receivedAtMs = receivedAtMs,
-        remoteReceivedStatus = MessageStatus.REMOTE_RECEIVED
-    ) > 0
+    ): Boolean = database.withTransaction {
+        messageDao.markRemoteReceived(
+            protocolMessageId = protocolMessageId,
+            ackSenderId = ackSenderId,
+            localNodeId = localNodeId,
+            receivedAtMs = receivedAtMs,
+            remoteReceivedStatus = MessageStatus.REMOTE_RECEIVED
+        ) > 0 || messageDao.hasRemoteReceipt(protocolMessageId, ackSenderId, localNodeId)
+    }
 
     suspend fun updateStatus(messageId: String, status: Int) {
         messageDao.updateStatus(messageId, status)

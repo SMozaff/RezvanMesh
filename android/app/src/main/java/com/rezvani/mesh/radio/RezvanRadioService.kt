@@ -386,6 +386,8 @@ class RezvanRadioService : Service() {
                         radioController?.let { ActionDispatcher.dispatch(relayResult, it) }
                     }
 
+                    reconcileRoomJournal()
+
                     // Persist session state on a slow cadence, and always
                     // before doing anything that can end this service. Android
                     // gives no reliable "about to be killed" signal, so a save
@@ -460,6 +462,54 @@ class RezvanRadioService : Service() {
                 }
                 delay(1000L)
             }
+        }
+    }
+
+    /**
+     * A native event is peeked, checkpointed, committed to Room, then
+     * removed and checkpointed. Process death at either boundary replays
+     * the same stable ID through Room's idempotent transactions.
+     */
+    private suspend fun reconcileRoomJournal() {
+        val ptr = enginePtr
+        if (ptr == 0L || isDestroyed.get()) return
+        val result = withContext(Dispatchers.IO) {
+            com.rezvani.mesh.MeshCore.nativePeekRoomEvent(ptr)
+        } ?: return
+        if (!withContext(Dispatchers.IO) { saveEngineState() }) return
+        val connection = meshConnection ?: backgroundConnection
+        dispatchIncomingActions(
+            result,
+            null,
+            onMessage = { msg ->
+                val id = msg.protocolMessageId
+                if (id != null) {
+                    val receipt = connection.commitJournaledDirect(msg)
+                    confirmRoomEvent(ptr, false, msg.senderId, id, receipt != null)
+                    if (receipt != null) {
+                        sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
+                    } else {
+                        DiagLogger.ble("Reliable inbound event rejected by Room; no receipt sent")
+                    }
+                }
+            },
+            onAck = { id, peer ->
+                val owner = ownNodeId?.copyOf()
+                if (owner != null) {
+                    val accepted = connection.onMessageAcknowledged(id, peer, owner)
+                    confirmRoomEvent(ptr, true, peer, id, accepted)
+                }
+            }
+        )
+    }
+
+    private suspend fun confirmRoomEvent(ptr: Long, ack: Boolean, peer: ByteArray, id: ByteArray, accepted: Boolean) {
+        if (isDestroyed.get() || enginePtr != ptr) return
+        val custody = withContext(Dispatchers.IO) {
+            com.rezvani.mesh.MeshCore.nativeConfirmRoomEvent(ptr, ack, peer, id, accepted)
+        }
+        if (withContext(Dispatchers.IO) { saveEngineState() } && custody != null && !isDestroyed.get()) {
+            radioController?.let { ActionDispatcher.dispatch(custody, it) }
         }
     }
 

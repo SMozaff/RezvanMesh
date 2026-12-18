@@ -2,13 +2,14 @@
 
 use crate::action::Action;
 use crate::power::{compute_state, PowerState};
-use crate::relay_queue::{self, RelayEntry};
+use crate::relay_queue::{self, CustodyAttempt, RelayEntry};
+use crate::room_journal::{self, RoomEvent};
 use crate::routing::RoutingTable;
 use crate::session::SessionManager;
 use rezvan_common::{
     AdvBeaconExt, DecryptedMessage, DirectMessageEnvelopeV1, MeshPacketHeader,
     MessageAckEnvelopeV1, MessageId, NodeId, MESH_PACKET_SIGNATURE_LEN, MESH_PACKET_VERSION,
-    PACKET_TYPE_MESSAGE_ACK, PACKET_TYPE_SIGNED_DIRECT,
+    PACKET_TYPE_CUSTODY_ACK, PACKET_TYPE_MESSAGE_ACK, PACKET_TYPE_SIGNED_DIRECT,
 };
 use rezvan_crypto::CryptoProvider;
 
@@ -30,6 +31,7 @@ pub struct MeshEngine {
     unsigned_order: std::collections::VecDeque<[u8; 32]>,
     ingress_packets: u16,
     relay_queue: Vec<RelayEntry>,
+    room_events: Vec<RoomEvent>,
 }
 
 impl MeshEngine {
@@ -57,6 +59,7 @@ impl MeshEngine {
             unsigned_order: std::collections::VecDeque::new(),
             ingress_packets: 0,
             relay_queue: Vec::new(),
+            room_events: Vec::new(),
         }
     }
 
@@ -192,13 +195,111 @@ impl MeshEngine {
         self.process_incoming_with_budget(raw_packet, rssi, timestamp, None)
     }
 
+    /// JNI receive path: journal reliable endpoint events in the same
+    /// checkpoint as the ratchet before returning any result to Android.
+    pub fn process_incoming_durable(
+        &mut self,
+        raw_packet: &[u8],
+        rssi: i32,
+        timestamp: u64,
+    ) -> Vec<Action> {
+        let header = MeshPacketHeader::deserialize(raw_packet);
+        // Refuse endpoint ciphertext before ratchet mutation when full.
+        // Discovery and relay traffic remain usable during Room failures.
+        if self.room_events.len() >= room_journal::MAX_EVENTS
+            && header.as_ref().is_some_and(|h| {
+                h.destination == self.node_id
+                    && matches!(h.packet_type, 0x02 | 0x09 | PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK)
+            })
+        {
+            return Vec::new();
+        }
+        let (message, actions) = self.process_incoming(raw_packet, rssi, timestamp);
+        // Only a successfully decrypted/bound endpoint event below can
+        // carry a terminal custody proof. The receive path already verified
+        // both signatures and the wrapper's next-hop binding.
+        let custody = header.filter(|h| h.packet_type == 0x09).map(|h| CustodyAttempt {
+            next_hop: h.originator,
+            wrapper_hash: relay_queue::wrapper_hash(raw_packet),
+        });
+        let mut outgoing = Vec::new();
+        let mut journaled = false;
+        if let Some(msg) = message {
+            if let Some(id) = msg.protocol_message_id {
+                journaled |= room_journal::admit(&mut self.room_events, RoomEvent {
+                    ack: false,
+                    peer: msg.sender_id,
+                    id,
+                    message: msg.serialize(),
+                    custody: custody.clone(),
+                });
+            } else {
+                outgoing.push(Action::NotifyUi { decrypted_message: msg });
+            }
+        }
+        for action in actions {
+            if let Action::MessageAcknowledged { message_id, ack_sender } = action {
+                journaled |= room_journal::admit(&mut self.room_events, RoomEvent {
+                    ack: true,
+                    peer: ack_sender,
+                    id: message_id,
+                    message: Vec::new(),
+                    custody: custody.clone(),
+                });
+            } else {
+                outgoing.push(action);
+            }
+        }
+        if journaled {
+            outgoing.push(Action::DiagLog {
+                tag: "DELIVERY".into(),
+                level: 1,
+                message: "Reliable endpoint event awaiting Room commit".into(),
+            });
+        }
+        outgoing
+    }
+
+    /// Round-robin peek; a failed database transaction must leave the event.
+    pub fn peek_room_event(&mut self) -> Vec<Action> {
+        if self.room_events.is_empty() {
+            return Vec::new();
+        }
+        let event = self.room_events.remove(0);
+        let action = event.action();
+        self.room_events.push(event);
+        action.into_iter().collect()
+    }
+
+    /// Called only after Room resolves the exact event. Rejected/conflicting
+    /// events are removed without a custody proof; transient errors do not
+    /// call this method. Android checkpoints this removal before radio send.
+    pub fn confirm_room_event(
+        &mut self,
+        ack: bool,
+        peer: NodeId,
+        id: MessageId,
+        accepted: bool,
+    ) -> Vec<Action> {
+        let Some(index) = self.room_events.iter().position(|event| event.same_key(ack, peer, id)) else {
+            return Vec::new();
+        };
+        let event = self.room_events.remove(index);
+        if accepted {
+            if let Some(proof) = event.custody {
+                return vec![self.build_custody_ack(proof.next_hop, &proof.wrapper_hash)];
+            }
+        }
+        Vec::new()
+    }
+
     // Only the verified, non-nested forwarding envelope may supply a budget.
     fn process_incoming_with_budget(
         &mut self,
         raw_packet: &[u8],
         rssi: i32,
         timestamp: u64,
-        budget: Option<(u8, NodeId)>,
+        budget: Option<(u8, NodeId, [u8; 32])>,
     ) -> (Option<DecryptedMessage>, Vec<Action>) {
         // ── (A) BLE advertisement beacon (AdvBeaconExt, 24 bytes) ───────────
         // These arrive on the beacon path (RadioControllerImpl feeds raw
@@ -282,6 +383,7 @@ impl MeshEngine {
                 | 0x09
                 | PACKET_TYPE_MESSAGE_ACK
                 | PACKET_TYPE_SIGNED_DIRECT
+                | PACKET_TYPE_CUSTODY_ACK
         );
 
         // The frame must be *exactly* as long as the header claims, for signed
@@ -400,7 +502,9 @@ impl MeshEngine {
 
             // Do not accept a receipt carrying a key registered under an unrelated NodeId,
             // including stale or imported peer bundles.
-            if relay_queue::is_durable_type(header.packet_type)
+            if (relay_queue::is_durable_type(header.packet_type)
+                || header.packet_type == PACKET_TYPE_CUSTODY_ACK
+                || header.packet_type == 0x09)
                 && (rezvan_common::compute_node_id(&ed25519_key) != header.originator
                     || self.sessions.peer_identity_changed(&header.originator))
             {
@@ -474,6 +578,34 @@ impl MeshEngine {
             }
             return (None, Vec::new());
         }
+        if header.packet_type == PACKET_TYPE_CUSTODY_ACK {
+            if budget.is_some()
+                || header.ttl != 1
+                || header.destination != self.node_id
+                || header.next_hop != self.node_id
+                || header.payload_len != 32
+            {
+                return (None, Vec::new());
+            }
+            let digest = &raw_packet[MeshPacketHeader::SIZE..payload_end];
+            let before = self.relay_queue.len();
+            self.relay_queue.retain(|entry| {
+                !entry.expected_custody.as_ref().is_some_and(|attempt| {
+                    attempt.next_hop == header.originator && attempt.wrapper_hash.as_slice() == digest
+                })
+            });
+            if self.relay_queue.len() != before {
+                return (
+                    None,
+                    vec![Action::DiagLog {
+                        tag: "RELAY".into(),
+                        level: 1,
+                        message: "Next relay accepted durable custody".into(),
+                    }],
+                );
+            }
+            return (None, Vec::new());
+        }
         if header.packet_type == 0x09 {
             let Some(inner) = raw_packet.get(MeshPacketHeader::SIZE..payload_end) else {
                 return (None, Vec::new());
@@ -489,6 +621,8 @@ impl MeshEngine {
                     0x03 | 0x06 | PACKET_TYPE_MESSAGE_ACK | PACKET_TYPE_SIGNED_DIRECT
                 )
                 || header.destination != original.destination
+                || (relay_queue::is_durable_type(original.packet_type)
+                    && header.next_hop != self.node_id)
                 || header.ttl == 0
                 || header.ttl >= original.ttl
             {
@@ -498,7 +632,7 @@ impl MeshEngine {
                 inner,
                 rssi,
                 timestamp,
-                Some((header.ttl, header.originator)),
+                Some((header.ttl, header.originator, relay_queue::wrapper_hash(raw_packet))),
             );
         }
         if header.packet_type == 0x05 {
@@ -518,6 +652,22 @@ impl MeshEngine {
             0x02 | 0x03 | 0x06 | PACKET_TYPE_MESSAGE_ACK | PACKET_TYPE_SIGNED_DIRECT
         );
         if is_relay_candidate {
+            // An exact repeat from the same upstream relay can regenerate
+            // an ACK only while this node still retains a valid queue entry.
+            // This check follows both signature checks, and never resets age.
+            if let Some((remaining, previous, digest)) = budget {
+                let now = relay_queue::now_secs();
+                if relay_queue::is_durable_type(header.packet_type)
+                    && self.relay_queue.iter().any(|entry| {
+                        entry.eligible(now)
+                            && entry.previous_hop == previous
+                            && entry.budget == remaining
+                            && entry.packet == raw_packet
+                    })
+                {
+                    return (None, vec![self.build_custody_ack(previous, &digest)]);
+                }
+            }
             let duplicate = if header.packet_type == 0x02 {
                 // An unsigned header cannot advance a signed origin's window.
                 // Fingerprint immutable ciphertext and endpoints, excluding
@@ -550,7 +700,8 @@ impl MeshEngine {
                 if is_broadcast {
                     return (None, Vec::new());
                 }
-                let (remaining, previous_hop) = budget.unwrap_or((header.ttl, header.originator));
+                let (remaining, previous_hop, _) =
+                    budget.unwrap_or((header.ttl, header.originator, [0; 32]));
                 let now = relay_queue::now_secs();
                 self.relay_queue.retain(|entry| entry.eligible(now));
                 let entry = RelayEntry {
@@ -560,10 +711,16 @@ impl MeshEngine {
                     inserted_at: now,
                     due_at: now,
                     attempts: 0,
+                    expected_custody: None,
                 };
                 if relay_queue::admit(&mut self.relay_queue, entry, now) {
                     // A nonempty action frame makes Android checkpoint the
                     // admission even when no outgoing route is available.
+                    // A custody proof only acknowledges an authenticated
+                    // forwarding wrapper, never submission at the origin.
+                    if let Some((_, previous, digest)) = budget {
+                        return (None, vec![self.build_custody_ack(previous, &digest)]);
+                    }
                     return (
                         None,
                         vec![Action::DiagLog {
@@ -577,7 +734,7 @@ impl MeshEngine {
             }
             if header.ttl > 0 && (!addressed_to_us || is_broadcast) {
                 if let Some(action) =
-                    self.build_relay_action(&header, raw_packet, budget.map(|(ttl, _)| ttl))
+                    self.build_relay_action(&header, raw_packet, budget.map(|(ttl, _, _)| ttl))
                 {
                     let mut actions = vec![action];
                     // Unicast not addressed to us: nothing local to do, stop here.
@@ -825,6 +982,10 @@ impl MeshEngine {
                     next_hop,
                     &entry.packet,
                 );
+                entry.expected_custody = Some(CustodyAttempt {
+                    next_hop,
+                    wrapper_hash: relay_queue::wrapper_hash(&data),
+                });
                 entry.mark_attempt(now);
                 actions.push(Action::SendBlePacket {
                     target: next_hop,
@@ -835,6 +996,20 @@ impl MeshEngine {
         }
         self.relay_queue = queue;
         actions
+    }
+
+    fn build_custody_ack(&mut self, previous: NodeId, digest: &[u8; 32]) -> Action {
+        let data = self.build_signed_packet_for_next_hop(
+            PACKET_TYPE_CUSTODY_ACK,
+            1,
+            &previous,
+            previous,
+            digest,
+        );
+        Action::SendBlePacket {
+            target: previous,
+            data,
+        }
     }
 
     fn verify_restored_relay(&self, entry: &RelayEntry) -> bool {
@@ -1404,6 +1579,7 @@ impl MeshEngine {
             ogm_sequence: self.ogm_sequence,
             adv_sequence: self.adv_sequence,
             relay_queue: self.relay_queue.clone(),
+            room_events: self.room_events.clone(),
         })
     }
 
@@ -1420,6 +1596,10 @@ impl MeshEngine {
         self.routing.import_state(state.routing);
         self.ogm_sequence = state.ogm_sequence;
         self.adv_sequence = state.adv_sequence;
+        self.room_events.clear();
+        for event in state.room_events {
+            room_journal::admit(&mut self.room_events, event);
+        }
         self.relay_queue.clear();
         let now = relay_queue::now_secs();
         for entry in state.relay_queue {
@@ -2275,6 +2455,49 @@ mod tests {
             relayed_header.destination, carol.node_id,
             "destination must be preserved through relay"
         );
+    }
+
+    #[test]
+    fn journaled_endpoint_custody_is_only_released_after_room_confirmation() {
+        let mut alice = make_engine(1);
+        let mut bob = make_engine(2);
+        let mut carol = make_engine(3);
+        exchange_key_announcements(&mut alice, &mut bob);
+        exchange_key_announcements(&mut alice, &mut carol);
+        exchange_key_announcements(&mut bob, &mut carol);
+        seed_route(&mut alice, carol.node_id, bob.node_id);
+        seed_route(&mut bob, carol.node_id, carol.node_id);
+        let sent = alice.send_reliable_message(&carol.node_id, [9; 16], 1, 0, b"durable");
+        let Action::SendBlePacket { data, .. } = &sent[0] else {
+            panic!("expected direct");
+        };
+        bob.process_incoming(data, -60, 0);
+        let forwarded = bob.drain_relay_queue();
+        let Action::SendBlePacket { data: wire, .. } = &forwarded[0] else {
+            panic!("expected relay");
+        };
+        let incoming = carol.process_incoming_durable(wire, -60, 0);
+        assert!(incoming.iter().all(|a| !matches!(a, Action::SendBlePacket { .. } | Action::NotifyUi { .. })));
+        assert_eq!(bob.relay_queue.len(), 1);
+        let state = carol.export_state().unwrap();
+        let mut restored = make_engine(3);
+        restored.import_state(state).unwrap();
+        assert!(matches!(restored.peek_room_event().as_slice(), [Action::NotifyUi { .. }]));
+        let custody = restored.confirm_room_event(false, alice.node_id, [9; 16], true);
+        let Action::SendBlePacket { data: proof, .. } = &custody[0] else {
+            panic!("expected terminal custody");
+        };
+        // A different peer signing the same digest cannot evict this entry.
+        let digest = relay_queue::wrapper_hash(wire);
+        let wrong = alice.build_custody_ack(bob.node_id, &digest);
+        let Action::SendBlePacket { data: wrong_proof, .. } = wrong else {
+            panic!("expected custody");
+        };
+        bob.process_incoming(&wrong_proof, -60, 0);
+        assert_eq!(bob.relay_queue.len(), 1);
+        bob.process_incoming(proof, -60, 0);
+        assert!(bob.relay_queue.is_empty());
+        assert!(restored.peek_room_event().is_empty());
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub type MessageId = [u8; 16];
 pub const PACKET_TYPE_MESSAGE_ACK: u8 = 0x07;
 /// Signed pairwise encrypted message, eligible for durable relay custody.
 pub const PACKET_TYPE_SIGNED_DIRECT: u8 = 0x0A;
+/// One-hop signed durable-admission receipt; never an end-to-end ACK.
+pub const PACKET_TYPE_CUSTODY_ACK: u8 = 0x0B;
 pub const DIRECT_ENVELOPE_MAGIC: [u8; 2] = *b"RM";
 pub const DIRECT_ENVELOPE_VERSION: u8 = 0x01;
 pub const ACK_ENVELOPE_MAGIC: [u8; 2] = *b"RA";
