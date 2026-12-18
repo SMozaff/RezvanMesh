@@ -35,8 +35,9 @@ tombstones, rejects conflicts/capacity overflow, and never overwrites existing
 records. Imported outgoing records are cancelled/unmanaged historical rows,
 not delivery claims or active transmissions. The archive excludes identity
 seeds, native ratchets, contacts/channel keys, legacy/non-direct messages,
-media and attachment files. The existing identity backup/recovery workflow is
-separate. No automatic native snapshot rollback or destructive reset is
+media and attachment files. The local Keystore identity remains separate; cross-device identity
+migration is not implemented. Offline history export can derive the public
+node ID without starting the native ratchet. No automatic native snapshot rollback or destructive reset is
 introduced. Device-bound rescue remains available for an unreadable database.
 
 ## Qualification boundary

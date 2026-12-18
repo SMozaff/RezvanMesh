@@ -435,6 +435,15 @@ class MainActivity : ComponentActivity() {
     private suspend fun ensureIdentityExists() {
         val existing = withContext(Dispatchers.IO) { IdentityBackupHelper.loadSeed(this@MainActivity) }
         if (existing == null) {
+            val established = withContext(Dispatchers.IO) {
+                java.io.File(filesDir, "mesh_engine_state.bin").exists() ||
+                    AppDatabase.recoveryFiles(this@MainActivity).any { it.exists() } ||
+                    getSharedPreferences("rezvan_delivery_guard", Context.MODE_PRIVATE)
+                        .getBoolean("native_state_initialized", false)
+            }
+            if (established) throw com.rezvani.mesh.backup.IdentityStorageException(
+                "Identity seed is missing; existing encrypted state was preserved."
+            )
             // Identity is always a securely generated random seed -- never
             // derived from a hardware identifier like the MAC address (see
             // security audit finding #2: MAC-derived keys are guessable and

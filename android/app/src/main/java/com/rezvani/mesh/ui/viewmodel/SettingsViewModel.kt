@@ -132,8 +132,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             try {
                 val status = withContext(Dispatchers.IO) {
-                    val owner = MeshServiceConnection.ownNodeId.value?.joinToString("") { "%02x".format(it) }
-                        ?: error("Start the mesh service to establish your identity")
+                    val seed = com.rezvani.mesh.backup.IdentityBackupHelper.loadSeed(context)
+                        ?: error("Original mesh identity unavailable")
+                    val owner = try {
+                        com.rezvani.mesh.MeshCore.nativeIdentityNodeId(seed)?.joinToString("") { "%02x".format(it) }
+                            ?: error("Cannot derive mesh identity")
+                    } finally {
+                        seed.fill(0)
+                    }
                     if (restore) {
                         val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open archive")
                         val snapshot = input.use { HistoryArchive.read(it, password) }

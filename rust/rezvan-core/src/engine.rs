@@ -223,12 +223,15 @@ impl MeshEngine {
         // Only a successfully decrypted/bound endpoint event below can
         // carry a terminal custody proof. The receive path already verified
         // both signatures and the wrapper's next-hop binding.
-        let custody_receipt = header.as_ref().filter(|h| h.packet_type == 0x09).and_then(|h| {
-            let end = MeshPacketHeader::SIZE + h.payload_len as usize;
-            raw_packet.get(MeshPacketHeader::SIZE..end).map(|original| {
-                CustodyReceipt::new(original, h.originator, h.ttl, relay_queue::now_secs())
-            })
-        });
+        let custody_receipt = header
+            .as_ref()
+            .filter(|h| h.packet_type == 0x09)
+            .and_then(|h| {
+                let end = MeshPacketHeader::SIZE + h.payload_len as usize;
+                raw_packet.get(MeshPacketHeader::SIZE..end).map(|original| {
+                    CustodyReceipt::new(original, h.originator, h.ttl, relay_queue::now_secs())
+                })
+            });
         let custody = header
             .filter(|h| h.packet_type == 0x09)
             .map(|h| CustodyAttempt {
@@ -318,7 +321,11 @@ impl MeshEngine {
         let event = self.room_events.remove(index);
         if accepted {
             if let Some(receipt) = event.custody_receipt {
-                relay_queue::remember_receipt(&mut self.custody_receipts, receipt, relay_queue::now_secs());
+                relay_queue::remember_receipt(
+                    &mut self.custody_receipts,
+                    receipt,
+                    relay_queue::now_secs(),
+                );
             }
             if let Some(proof) = event.custody {
                 return vec![self.build_custody_ack(proof.next_hop, &proof.wrapper_hash)];
@@ -631,7 +638,8 @@ impl MeshEngine {
             if let Some(index) = matched {
                 let entry = self.relay_queue.remove(index);
                 let now = relay_queue::now_secs();
-                let receipt = CustodyReceipt::new(&entry.packet, entry.previous_hop, entry.budget, now);
+                let receipt =
+                    CustodyReceipt::new(&entry.packet, entry.previous_hop, entry.budget, now);
                 relay_queue::remember_receipt(&mut self.custody_receipts, receipt, now);
                 return (
                     None,
@@ -701,7 +709,10 @@ impl MeshEngine {
                 let now = relay_queue::now_secs();
                 let receipt = CustodyReceipt::new(raw_packet, previous, remaining, now);
                 if relay_queue::is_durable_type(header.packet_type)
-                    && self.custody_receipts.iter().any(|old| old.valid(now) && old.matches(&receipt))
+                    && self
+                        .custody_receipts
+                        .iter()
+                        .any(|old| old.valid(now) && old.matches(&receipt))
                 {
                     return (None, vec![self.build_custody_ack(previous, &digest)]);
                 }
@@ -2559,16 +2570,24 @@ mod tests {
         // Drop the genuine proof, restart the terminal node, and retry with
         // a new signed wrapper. It must re-ACK the exact accepted original.
         let mut restarted = make_engine(3);
-        restarted.import_state(restored.export_state().unwrap()).unwrap();
+        restarted
+            .import_state(restored.export_state().unwrap())
+            .unwrap();
         bob.relay_queue[0].due_at = 0;
         let retry = bob.drain_relay_queue();
-        let Action::SendBlePacket { data: retry_wire, .. } = &retry[0] else {
+        let Action::SendBlePacket {
+            data: retry_wire, ..
+        } = &retry[0]
+        else {
             panic!("expected retry");
         };
         bob.process_incoming(proof, -60, 0);
         assert_eq!(bob.relay_queue.len(), 1);
         let response = restarted.process_incoming_durable(retry_wire, -60, 0);
-        let Action::SendBlePacket { data: retry_proof, .. } = &response[0] else {
+        let Action::SendBlePacket {
+            data: retry_proof, ..
+        } = &response[0]
+        else {
             panic!("expected regenerated custody proof");
         };
         bob.process_incoming(retry_proof, -60, 0);
