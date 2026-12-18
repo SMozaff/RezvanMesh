@@ -52,19 +52,39 @@ pub fn parse(wire: &[u8], now: u64) -> Option<Alert<'_>> {
     }
     let body = &wire[36..];
     std::str::from_utf8(body).ok()?;
-    Some(Alert { id, created, expires, body })
+    Some(Alert {
+        id,
+        created,
+        expires,
+        body,
+    })
 }
 
 pub fn admit(seen: &mut Vec<Seen>, sender: NodeId, alert: &Alert<'_>, now: u64) -> bool {
     seen.retain(|entry| entry.expires > now);
     if seen.len() >= MAX_TRACKED
-        || seen.iter().any(|entry| entry.sender == sender && entry.id == alert.id)
-        || seen.iter().filter(|entry| now.saturating_sub(entry.accepted) < 60).count() >= MAX_GLOBAL
-        || seen.iter().filter(|entry| entry.sender == sender && now.saturating_sub(entry.accepted) < 60).count() >= MAX_PER_ORIGIN
+        || seen
+            .iter()
+            .any(|entry| entry.sender == sender && entry.id == alert.id)
+        || seen
+            .iter()
+            .filter(|entry| now.saturating_sub(entry.accepted) < 60)
+            .count()
+            >= MAX_GLOBAL
+        || seen
+            .iter()
+            .filter(|entry| entry.sender == sender && now.saturating_sub(entry.accepted) < 60)
+            .count()
+            >= MAX_PER_ORIGIN
     {
         return false;
     }
-    seen.push(Seen { sender, id: alert.id, expires: alert.expires, accepted: now });
+    seen.push(Seen {
+        sender,
+        id: alert.id,
+        expires: alert.expires,
+        accepted: now,
+    });
     true
 }
 
