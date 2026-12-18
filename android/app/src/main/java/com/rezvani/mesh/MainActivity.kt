@@ -255,6 +255,7 @@ class MainActivity : ComponentActivity() {
                             result = perm,
                             onRequestPermissions = { requestMissingPermissions() },
                             onOpenBtSettings = { openBtSettings() },
+                            onOpenWifiSettings = { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
                             onOpenLocationSettings = { openLocationSettings() },
                             onOpenAppSettings = { openAppSettings() },
                             onOpenBattery = { openBatteryOptimization() }
@@ -563,7 +564,8 @@ fun PermissionGate(
     onOpenBtSettings: () -> Unit,
     onOpenLocationSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
-    onOpenBattery: () -> Unit
+    onOpenBattery: () -> Unit,
+    onOpenWifiSettings: () -> Unit = onOpenAppSettings
 ) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -601,8 +603,8 @@ fun PermissionGate(
             label = "Wi-Fi Direct",
             description = "Alternative transport when supported and Wi-Fi is enabled",
             granted = result.wifiEnabled && result.nearbyWifiPermission,
-            actionLabel = "Settings",
-            onAction = onOpenAppSettings
+            actionLabel = if (result.wifiEnabled) "Grant" else "Turn On",
+            onAction = if (result.wifiEnabled) onRequestPermissions else onOpenWifiSettings
         )
 
         // Location toggle
