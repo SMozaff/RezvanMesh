@@ -377,6 +377,15 @@ class RezvanRadioService : Service() {
                         radioController?.let { ActionDispatcher.dispatch(result, it) }
                     }
 
+                    // Relay retries have their own bounded batch. Persist the
+                    // updated retry counters and signing sequence before radio dispatch.
+                    val relayResult = withContext(Dispatchers.IO) {
+                        com.rezvani.mesh.MeshCore.nativeDrainRelayQueue(enginePtr)
+                    }
+                    if (relayResult != null && withContext(Dispatchers.IO) { saveEngineState() }) {
+                        radioController?.let { ActionDispatcher.dispatch(relayResult, it) }
+                    }
+
                     // Persist session state on a slow cadence, and always
                     // before doing anything that can end this service. Android
                     // gives no reliable "about to be killed" signal, so a save

@@ -366,7 +366,6 @@ impl RoutingTable {
     }
 
     /// Return all known routes for a destination (up to 3).
-    #[cfg(test)]
     pub fn get_routes(&self, dest: &NodeId) -> &[RouteEntry] {
         self.routes.get(dest).map(|v| v.as_slice()).unwrap_or(&[])
     }

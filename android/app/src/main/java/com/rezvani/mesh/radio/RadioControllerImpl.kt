@@ -628,6 +628,9 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         // Until MTU discovery, admit conservatively against the default MTU.
         // Never evict a previously accepted packet to make room for a new one.
         if (!BleFragmenter.canFragment(data.size, 23)) {
+            // Establish the link for a subsequent durable relay attempt,
+            // without claiming admission until the negotiated MTU is known.
+            ensureBleSender(nodeIdHex)
             return@synchronized SendResult.Failed("Packet exceeds the pre-negotiation BLE limit")
         }
         if (!connectToPeer(mac)) {

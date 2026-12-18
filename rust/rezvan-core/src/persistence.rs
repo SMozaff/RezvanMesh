@@ -67,6 +67,8 @@ pub struct PersistedEngineState {
     pub routing: crate::routing::PersistedRoutingState,
     pub ogm_sequence: u32,
     pub adv_sequence: u32,
+    #[serde(default)]
+    pub relay_queue: Vec<crate::relay_queue::RelayEntry>,
 }
 
 #[derive(Debug)]

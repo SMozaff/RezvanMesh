@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock};
 mod action;
 mod engine;
 mod persistence;
+mod relay_queue;
 mod power;
 mod routing;
 mod session;
@@ -275,6 +276,23 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeTick(
 
     let serialized = action::serialize_actions(&actions);
     vec_to_jbytearray(&mut env, &serialized).unwrap_or(std::ptr::null_mut())
+}
+
+/// Return only buffered relay actions so Android can checkpoint before dispatch.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDrainRelayQueue(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+) -> jbyteArray {
+    let Some(actions) = with_engine(core_ptr, |engine| engine.drain_relay_queue()) else {
+        return std::ptr::null_mut();
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_to_jbytearray(&mut env, &action::serialize_actions(&actions))
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
