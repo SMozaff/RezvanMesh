@@ -78,3 +78,47 @@ pub struct Transition {
     pub snapshot: Channel,
     pub pending: Vec<NodeId>,
 }
+
+impl Transition {
+    /// A revocation notification has no key and its stale lease is bounded.
+    /// A transfer carries authority and must not be discarded on lease expiry.
+    pub fn pending_at(&self, now: u64) -> bool {
+        !self.pending.is_empty()
+            && (!(self.snapshot.left && self.snapshot.key.is_none() && !self.snapshot.retired)
+                || now < self.snapshot.expires.saturating_add(30))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_revocation_releases_capacity_but_transfer_does_not() {
+        let mut job = Transition {
+            snapshot: Channel {
+                meta: Metadata {
+                    id: 1,
+                    owner: [1; 8],
+                    name: "test".into(),
+                    description: String::new(),
+                    private: true,
+                },
+                epoch: 2,
+                members: vec![[1; 8]],
+                key: None,
+                expires: 100,
+                left: true,
+                retired: false,
+                acknowledged: Vec::new(),
+                previous_owner: None,
+            },
+            pending: vec![[2; 8]],
+        };
+        assert!(job.pending_at(129));
+        assert!(!job.pending_at(130));
+        job.snapshot.left = false;
+        job.snapshot.key = Some([3; 32]);
+        assert!(job.pending_at(1000));
+    }
+}

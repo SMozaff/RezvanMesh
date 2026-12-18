@@ -243,13 +243,17 @@ impl MeshEngine {
         let header = MeshPacketHeader::deserialize(raw_packet);
         // Refuse endpoint ciphertext before ratchet mutation when full.
         // Discovery and relay traffic remain usable during Room failures.
-        if self.room_events.len() >= room_journal::MAX_EVENTS
+        if self.room_events.len() >= room_journal::MAX_NORMAL_EVENTS
             && header.as_ref().is_some_and(|h| {
+                let kind = if h.packet_type == 0x09 {
+                    raw_packet.get(MeshPacketHeader::SIZE..)
+                        .and_then(MeshPacketHeader::deserialize)
+                        .map(|inner| inner.packet_type)
+                } else {
+                    Some(h.packet_type)
+                };
                 h.destination == self.node_id
-                    && matches!(
-                        h.packet_type,
-                        0x02 | 0x09 | PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK
-                    )
+                    && matches!(kind, Some(0x02 | PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK))
             })
         {
             return Vec::new();
@@ -278,7 +282,7 @@ impl MeshEngine {
         if let Some(msg) = message {
             if let Some(id) = msg.protocol_message_id {
                 let emergency = msg.message_type == 3;
-                journaled |= room_journal::admit(
+                journaled |= room_journal::admit_live(
                     &mut self.room_events,
                     RoomEvent {
                         ack: false,
@@ -305,7 +309,7 @@ impl MeshEngine {
                 ack_sender,
             } = action
             {
-                journaled |= room_journal::admit(
+                journaled |= room_journal::admit_live(
                     &mut self.room_events,
                     RoomEvent {
                         ack: true,
@@ -773,9 +777,8 @@ impl MeshEngine {
 
         // Validate emergency semantics before relay admission, not merely UI dispatch.
         if header.packet_type == 0x03 {
-            if self.room_events.len() >= room_journal::MAX_EVENTS {
-                return (None, Vec::new());
-            }
+            // A full local journal must not suppress propagation to other nodes.
+            // Durable admission remains bounded; no receipt is armed without Room.
             let now = relay_queue::now_secs();
             let Some(alert) =
                 crate::emergency::parse(&raw_packet[MeshPacketHeader::SIZE..payload_end], now)
@@ -2135,7 +2138,8 @@ impl MeshEngine {
             .channel_transitions
             .into_iter()
             .filter(|job| {
-                job.snapshot.valid() && job.pending.len() <= crate::managed_channel::MAX_MEMBERS
+                job.snapshot.valid() && job.pending_at(now)
+                    && job.pending.len() <= crate::managed_channel::MAX_MEMBERS
             })
             .take(crate::managed_channel::MAX_CHANNELS)
             .collect();
@@ -2458,6 +2462,7 @@ impl MeshEngine {
             if !channel.members.contains(&peer) || self.channel_transitions.len() >= MAX_CHANNELS {
                 return None;
             }
+            let previous_expiry = channel.expires;
             channel.members.retain(|member| *member != peer);
             channel.epoch = channel.epoch.checked_add(1)?;
             channel.acknowledged.clear();
@@ -2466,6 +2471,7 @@ impl MeshEngine {
             let mut tombstone = channel.clone();
             tombstone.key = None;
             tombstone.left = true;
+            tombstone.expires = tombstone.expires.max(previous_expiry);
             self.channel_transitions
                 .push(crate::managed_channel::Transition {
                     snapshot: tombstone,
@@ -2565,8 +2571,9 @@ impl MeshEngine {
                 }
             }
         }
-        self.channel_transitions
-            .retain(|job| !job.pending.is_empty());
+        let previous_jobs = self.channel_transitions.len();
+        self.channel_transitions.retain(|job| job.pending_at(now));
+        changed |= previous_jobs != self.channel_transitions.len();
         let mut candidates = Vec::new();
         for channel in &self.managed_channels {
             if channel.meta.owner == self.node_id && (!channel.left || channel.retired) {
@@ -2587,7 +2594,7 @@ impl MeshEngine {
             actions.push(Action::DiagLog {
                 tag: "CHANNEL".into(),
                 level: 1,
-                message: "Owner lease refreshed".into(),
+                message: "Owner lease or pending transition state updated".into(),
             });
         }
         if candidates.is_empty() || !self.adv_sequence.is_multiple_of(3) {
@@ -2669,7 +2676,17 @@ impl MeshEngine {
                 }
             }
             for job in &mut self.channel_transitions {
-                if job.snapshot.meta.id == id && job.snapshot.epoch == epoch {
+                let superseded_revocation = job.snapshot.left
+                    && job.snapshot.key.is_none()
+                    && !job.snapshot.retired
+                    && job.snapshot.meta.owner == self.node_id
+                    && job.snapshot.epoch < epoch
+                    && self.managed_channels.iter().any(|channel| {
+                        channel.meta.id == id && channel.meta.owner == self.node_id
+                            && channel.epoch == epoch && channel.members.contains(&sender)
+                    });
+                if job.snapshot.meta.id == id
+                    && (job.snapshot.epoch == epoch || superseded_revocation) {
                     job.pending.retain(|peer| *peer != sender);
                 }
             }

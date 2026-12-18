@@ -73,3 +73,18 @@ The receipt retry horizon is the 120-second alert lifetime, not indefinite.
 Further independent security review and physical partition tests remain required.
 
 The receipt can also carry the last relay's signed wrapper header and signature. The origin verifies it against the retained original signed alert and counts distinct verified relay identities separately. This establishes that a relay signed a forwarding envelope, not that every physical transmission or complete path was observed.
+
+## Post-merge review hardening
+
+Eight native Room journal slots are reserved for emergency events. Ordinary
+endpoint ciphertext is refused before ratchet mutation at the normal admission
+limit, including signed relay envelopes. A completely full journal no longer
+prevents emergency relay propagation; the node cannot claim local receipt until
+Room has actually accepted an event. Existing checkpoints are restored using
+the original full journal capacity, avoiding upgrade-related event loss.
+
+Keyless revocation notification jobs expire after the bounded stale lease plus
+30 seconds, and a newer acknowledged epoch can supersede an older revocation
+job after explicit re-authorization. Expiration is not a delivery receipt.
+Authority-transfer jobs remain durable across lease expiry. Permanent previous-
+owner loss, clock failures, and physical topology qualification remain open.
