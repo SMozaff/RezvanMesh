@@ -67,6 +67,10 @@ pub struct PersistedEngineState {
     pub routing: crate::routing::PersistedRoutingState,
     pub ogm_sequence: u32,
     pub adv_sequence: u32,
+    #[serde(default)]
+    pub relay_queue: Vec<crate::relay_queue::RelayEntry>,
+    #[serde(default)]
+    pub room_events: Vec<crate::room_journal::RoomEvent>,
 }
 
 #[derive(Debug)]
@@ -131,6 +135,14 @@ pub fn save(
     }
 
     fs::rename(&tmp, path).map_err(PersistError::Io)?;
+    // The directory entry must also be durable before the caller sends a
+    // packet that depends on this ratchet checkpoint.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(PersistError::Io)?;
+    }
     Ok(())
 }
 

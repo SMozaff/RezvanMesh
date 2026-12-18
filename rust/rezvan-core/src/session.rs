@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 const MAX_PEER_KEYS: usize = 512;
 const MAX_KEY_BUNDLE_BYTES: usize = 256;
 
-use rezvan_common::{NodeId, CAPABILITY_FORMAT_VERSION, CAP_MESSAGE_ID_AND_ACK};
+use rezvan_common::{NodeId, CAPABILITY_FORMAT_VERSION, CAP_MESSAGE_ID_AND_ACK, CAP_SIGNED_DIRECT};
 use rezvan_crypto::{CryptoProvider, IdentityKeypair};
 use vodozemac::olm::{Account, OlmMessage, Session, SessionConfig};
 use vodozemac::olm::{AccountPickle, SessionPickle};
@@ -444,7 +444,7 @@ impl SessionManager {
         out.extend_from_slice(&epoch_key);
         // Optional, backward-compatible Gate 1 capability extension.
         out.push(CAPABILITY_FORMAT_VERSION);
-        out.extend_from_slice(&CAP_MESSAGE_ID_AND_ACK.to_be_bytes());
+        out.extend_from_slice(&(CAP_MESSAGE_ID_AND_ACK | CAP_SIGNED_DIRECT).to_be_bytes());
         out
     }
 
@@ -538,6 +538,12 @@ impl SessionManager {
             .get(peer)
             .map(|keys| keys.capabilities & CAP_MESSAGE_ID_AND_ACK != 0)
             .unwrap_or(false)
+    }
+
+    pub fn supports_signed_direct(&self, peer: &NodeId) -> bool {
+        self.peer_keys
+            .get(peer)
+            .is_some_and(|keys| keys.capabilities & CAP_SIGNED_DIRECT != 0)
     }
 
     // --- message encryption -------------------------------------------------
@@ -1029,7 +1035,7 @@ mod tests {
         assert_eq!(bundle1[164], CAPABILITY_FORMAT_VERSION);
         assert_eq!(
             u32::from_be_bytes(bundle1[165..169].try_into().unwrap()),
-            CAP_MESSAGE_ID_AND_ACK
+            CAP_MESSAGE_ID_AND_ACK | CAP_SIGNED_DIRECT
         );
         // Olm identity key (bytes 0..32) and mesh identity keys (64..128)
         // must stay the same across calls -- only the OTK (32..64) rotates.

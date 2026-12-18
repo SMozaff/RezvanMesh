@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Refresh
@@ -22,6 +23,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rezvani.mesh.R
+import com.rezvani.mesh.data.entities.MessageStatus
 import com.rezvani.mesh.data.entities.MessageEntity
 import com.rezvani.mesh.ui.viewmodel.ChatDetailViewModel
 import kotlinx.coroutines.launch
@@ -190,7 +192,8 @@ fun ChatDetailScreen(
                                 { viewModel.retryMessage(message) }
                             } else {
                                 null
-                            }
+                            },
+                            onCancel = { viewModel.cancelMessage(message) }
                         )
                     }
                 }
@@ -200,7 +203,7 @@ fun ChatDetailScreen(
 }
 
 @Composable
-fun MessageBubble(message: MessageEntity, onRetry: (() -> Unit)? = null) {
+fun MessageBubble(message: MessageEntity, onRetry: (() -> Unit)? = null, onCancel: (() -> Unit)? = null) {
     val isOutgoing = message.isOutgoing
     val dateFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val timeString = dateFormat.format(Date(message.timestamp))
@@ -247,7 +250,12 @@ fun MessageBubble(message: MessageEntity, onRetry: (() -> Unit)? = null) {
                     if (isOutgoing) {
                         Spacer(modifier = Modifier.width(4.dp))
                         MessageStatusIndicator(status = message.status)
-                        if (message.status == com.rezvani.mesh.data.entities.MessageStatus.FAILED && onRetry != null) {
+                        if (message.deliveryManaged && message.status in listOf(MessageStatus.QUEUED, MessageStatus.LOCAL_TRANSPORT_ACCEPTED) && onCancel != null) {
+                            IconButton(onClick = onCancel, modifier = Modifier.size(48.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.cancel_retries), modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        if (message.status in listOf(MessageStatus.FAILED, MessageStatus.EXPIRED) && onRetry != null) {
                             IconButton(
                                 onClick = onRetry,
                                 modifier = Modifier.size(48.dp)
@@ -281,6 +289,10 @@ fun MessageStatusIndicator(status: Int) {
         return
     }
     val (icon, tint, description) = when (status) {
+        MessageStatus.CANCELLED ->
+            Triple(Icons.Default.Close, MaterialTheme.colorScheme.outline, stringResource(R.string.status_retries_cancelled))
+        MessageStatus.EXPIRED ->
+            Triple(Icons.Default.Warning, MaterialTheme.colorScheme.error, stringResource(R.string.status_retry_expired))
         com.rezvani.mesh.data.entities.MessageStatus.REMOTE_RECEIVED ->
             Triple(Icons.Default.DoneAll, MaterialTheme.colorScheme.primary, stringResource(R.string.status_remote_received))
         com.rezvani.mesh.data.entities.MessageStatus.READ ->

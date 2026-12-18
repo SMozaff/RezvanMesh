@@ -10,6 +10,8 @@ mod action;
 mod engine;
 mod persistence;
 mod power;
+mod relay_queue;
+mod room_journal;
 mod routing;
 mod session;
 
@@ -236,19 +238,12 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeProcessIncoming(
         }
     };
 
-    let (decrypted_message, actions) = match with_engine(core_ptr, |engine| {
-        engine.process_incoming(&bytes, rssi, timestamp_us as u64)
+    let all_actions = match with_engine(core_ptr, |engine| {
+        engine.process_incoming_durable(&bytes, rssi, timestamp_us as u64)
     }) {
-        Some(pair) => pair,
+        Some(actions) => actions,
         None => return std::ptr::null_mut(),
     };
-
-    let mut all_actions = actions;
-    if let Some(msg) = decrypted_message {
-        all_actions.push(action::Action::NotifyUi {
-            decrypted_message: msg,
-        });
-    }
 
     if all_actions.is_empty() {
         return std::ptr::null_mut();
@@ -275,6 +270,67 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeTick(
 
     let serialized = action::serialize_actions(&actions);
     vec_to_jbytearray(&mut env, &serialized).unwrap_or(std::ptr::null_mut())
+}
+
+/// Return only buffered relay actions so Android can checkpoint before dispatch.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDrainRelayQueue(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+) -> jbyteArray {
+    let Some(actions) = with_engine(core_ptr, |engine| engine.drain_relay_queue()) else {
+        return std::ptr::null_mut();
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_to_jbytearray(&mut env, &action::serialize_actions(&actions))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativePeekRoomEvent(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+) -> jbyteArray {
+    let Some(actions) = with_engine(core_ptr, |engine| engine.peek_room_event()) else {
+        return std::ptr::null_mut();
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_to_jbytearray(&mut env, &action::serialize_actions(&actions))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeConfirmRoomEvent(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    ack: jboolean,
+    peer: JByteArray,
+    id: JByteArray,
+    accepted: jboolean,
+) -> jbyteArray {
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(id) = jbytearray_to_array::<16>(&mut env, &id) else {
+        return std::ptr::null_mut();
+    };
+    let Some(actions) = with_engine(core_ptr, |engine| {
+        engine.confirm_room_event(ack != 0, peer, id, accepted != 0)
+    }) else {
+        return std::ptr::null_mut();
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_to_jbytearray(&mut env, &action::serialize_actions(&actions))
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]

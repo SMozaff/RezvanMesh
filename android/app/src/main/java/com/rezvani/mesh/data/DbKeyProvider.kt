@@ -27,6 +27,7 @@ object DbKeyProvider {
     private const val PREFS_FILE = "rezvan_secure_dbkey"
     private const val KEY_DB_PASSPHRASE = "db_passphrase"
     private const val KEY_LENGTH_BYTES = 32
+    private var keyWriteFailed = false
 
     /**
      * Returns the per-install database passphrase, generating and persisting
@@ -37,24 +38,34 @@ object DbKeyProvider {
      */
     @Synchronized
     fun getOrCreateKey(context: Context): ByteArray {
+        if (keyWriteFailed) throw IdentityStorageException("Database key storage failed; restart before retrying.")
         val prefs = getPrefs(context)
         val existing = prefs.getString(KEY_DB_PASSPHRASE, null)
         if (existing != null) {
-            return try {
+            val key = try {
                 Base64.decode(existing, Base64.NO_WRAP)
             } catch (e: Exception) {
-                // Stored value is corrupt; regenerate rather than fail permanently.
-                generateAndStore(prefs)
+                throw IdentityStorageException("Stored database key is unreadable; original files preserved.", e)
             }
+            if (key.size != KEY_LENGTH_BYTES) {
+                throw IdentityStorageException("Stored database key has an invalid length; original files preserved.")
+            }
+            return key
+        }
+        if (AppDatabase.recoveryFiles(context).any { it.exists() }) {
+            throw IdentityStorageException("Database key is missing; existing encrypted files preserved.")
         }
         return generateAndStore(prefs)
     }
 
     private fun generateAndStore(prefs: SharedPreferences): ByteArray {
         val key = ByteArray(KEY_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
-        prefs.edit()
-            .putString(KEY_DB_PASSPHRASE, Base64.encodeToString(key, Base64.NO_WRAP))
-            .commit()
+        if (!prefs.edit()
+                .putString(KEY_DB_PASSPHRASE, Base64.encodeToString(key, Base64.NO_WRAP))
+                .commit()) {
+            keyWriteFailed = true
+            throw IdentityStorageException("Could not persist the database key.")
+        }
         return key
     }
 

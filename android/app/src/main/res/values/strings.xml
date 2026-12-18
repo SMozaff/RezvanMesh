@@ -211,4 +211,7 @@
     <string name="mesh_service_running">Mesh network active</string>
     <string name="mesh_channel_name">Mesh Service</string>
     <string name="mesh_channel_description">Rezvan Mesh network service</string>
+    <string name="cancel_retries">Stop automatic retries</string>
+    <string name="status_retries_cancelled">Retries stopped; delivery unconfirmed</string>
+    <string name="status_retry_expired">Retry budget exhausted; delivery unconfirmed</string>
 </resources>

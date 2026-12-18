@@ -8,6 +8,10 @@ pub type MessageId = [u8; 16];
 /// Gate 1 direct-message acknowledgement packet type. The outer packet is
 /// signed; its payload is encrypted with the existing pairwise session.
 pub const PACKET_TYPE_MESSAGE_ACK: u8 = 0x07;
+/// Signed pairwise encrypted message, eligible for durable relay custody.
+pub const PACKET_TYPE_SIGNED_DIRECT: u8 = 0x0A;
+/// One-hop signed durable-admission receipt; never an end-to-end ACK.
+pub const PACKET_TYPE_CUSTODY_ACK: u8 = 0x0B;
 pub const DIRECT_ENVELOPE_MAGIC: [u8; 2] = *b"RM";
 pub const DIRECT_ENVELOPE_VERSION: u8 = 0x01;
 pub const ACK_ENVELOPE_MAGIC: [u8; 2] = *b"RA";
@@ -15,6 +19,7 @@ pub const ACK_ENVELOPE_VERSION: u8 = 0x01;
 pub const ACK_CODE_RECEIVED: u8 = 0x01;
 pub const CAPABILITY_FORMAT_VERSION: u8 = 0x01;
 pub const CAP_MESSAGE_ID_AND_ACK: u32 = 1;
+pub const CAP_SIGNED_DIRECT: u32 = 2;
 
 /// Encrypted payload carried by a Gate 1 direct-message packet. The message
 /// identity is inside the existing Olm ciphertext so relays cannot correlate

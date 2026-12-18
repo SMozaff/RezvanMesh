@@ -144,17 +144,33 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
         }
     }
 
+    /**
+     * Native journal worker: a return value resolves this event permanently.
+     * Exceptions propagate so the native journal retains it for retry.
+     */
+    suspend fun commitJournaledDirect(msg: DecryptedMessage): ReceiptAcknowledgementRequest? {
+        val id = msg.protocolMessageId ?: return null
+        val protocolId = ProtocolMessageId.fromBytes(id) ?: return null
+        if (msg.messageType.toInt() != 0 || msg.timestamp <= 0 || msg.senderId.size != 8) return null
+        val sender = msg.senderId.joinToString("") { "%02x".format(it) }
+        val body = String(msg.content, Charsets.UTF_8)
+        if (!body.toByteArray(Charsets.UTF_8).contentEquals(msg.content)) return null
+        val stored = messageRepo.storeReceivedDirectMessage(sender, protocolId, msg.timestamp, body)
+        if (stored.inserted) remember(msg)
+        return if (stored.acknowledge) ReceiptAcknowledgementRequest(msg.senderId.copyOf(), id.copyOf()) else null
+    }
+
     private fun remember(msg: DecryptedMessage) {
         _receivedMessages.value = (_receivedMessages.value.takeLast(MAX_RECEIVED_MESSAGE_WINDOW - 1) + msg)
     }
 
     /** Called only after Rust signature, decryption, and binding checks pass. */
-    suspend fun onMessageAcknowledged(protocolMessageId: ByteArray, ackSender: ByteArray, localNodeId: ByteArray) {
-        val protocolId = ProtocolMessageId.fromBytes(protocolMessageId) ?: return
+    suspend fun onMessageAcknowledged(protocolMessageId: ByteArray, ackSender: ByteArray, localNodeId: ByteArray): Boolean {
+        val protocolId = ProtocolMessageId.fromBytes(protocolMessageId) ?: return false
         val senderHex = ackSender.joinToString("") { "%02x".format(it) }
-        if (ackSender.size != 8 || localNodeId.size != 8) return
+        if (ackSender.size != 8 || localNodeId.size != 8) return false
         val ownerHex = localNodeId.joinToString("") { "%02x".format(it) }
-        messageRepo.markRemoteReceived(protocolId, senderHex, ownerHex)
+        return messageRepo.markRemoteReceived(protocolId, senderHex, ownerHex)
     }
 
     override fun onServiceConnected(name: ComponentName?, service: IBinder?) {

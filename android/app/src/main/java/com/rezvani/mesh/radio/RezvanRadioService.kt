@@ -18,10 +18,12 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.rezvani.mesh.MeshServiceConnection
+import com.rezvani.mesh.data.AppDatabase
 import com.rezvani.mesh.data.DbKeyProvider
 import com.rezvani.mesh.data.entities.MessageStatus
 import com.rezvani.mesh.data.repositories.MessageRepository
 import com.rezvani.mesh.data.repositories.ProtocolMessageId
+import com.rezvani.mesh.data.repositories.DeliveryRetryPolicy
 import com.rezvani.mesh.ui.components.PowerState
 import com.rezvani.mesh.backup.IdentityBackupHelper
 import com.rezvani.mesh.utils.DiagLogger
@@ -169,6 +171,15 @@ class RezvanRadioService : Service() {
                 try {
                     val seed = IdentityBackupHelper.loadSeed(this@RezvanRadioService)
                     if (seed != null) {
+                        try {
+                            withContext(Dispatchers.IO) { AppDatabase.checkStorage(applicationContext) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            DiagLogger.err("SERVICE", "Database unavailable; mesh delivery paused")
+                            stopSelf()
+                            return@launch
+                        }
                         DiagLogger.ble("Service seed bytes: ${seed.size}")
                         initMeshEngine(seed)
                         return@launch
@@ -376,6 +387,17 @@ class RezvanRadioService : Service() {
                         radioController?.let { ActionDispatcher.dispatch(result, it) }
                     }
 
+                    // Relay retries have their own bounded batch. Persist the
+                    // updated retry counters and signing sequence before radio dispatch.
+                    val relayResult = withContext(Dispatchers.IO) {
+                        com.rezvani.mesh.MeshCore.nativeDrainRelayQueue(enginePtr)
+                    }
+                    if (relayResult != null && withContext(Dispatchers.IO) { saveEngineState() }) {
+                        radioController?.let { ActionDispatcher.dispatch(relayResult, it) }
+                    }
+
+                    reconcileRoomJournal()
+
                     // Persist session state on a slow cadence, and always
                     // before doing anything that can end this service. Android
                     // gives no reliable "about to be killed" signal, so a save
@@ -412,11 +434,12 @@ class RezvanRadioService : Service() {
                             ownerSeen = owner
                             lastClamp = now
                         }
+                        deliveryRepo.expireDirect(owner, now)
                         for (row in deliveryRepo.dueDirect(owner, now, 8)) {
                             ensureActive()
                             if (isDestroyed.get() || ownNodeId?.joinToString("") { "%02x".format(it) } != owner) break
                             val attemptAt = System.currentTimeMillis()
-                            val backoff = (30_000L * (1L shl row.deliveryAttempts.coerceIn(0, 4))).coerceAtMost(300_000L)
+                            val backoff = DeliveryRetryPolicy.backoffMs(row.deliveryAttempts)
                             val attempt = deliveryRepo.claimDirect(row, owner, attemptAt, attemptAt + backoff) ?: continue
                             val peer = row.recipientNodeId.orEmpty()
                             val messageId = ProtocolMessageId.toBytes(row.protocolMessageId.orEmpty())
@@ -427,7 +450,10 @@ class RezvanRadioService : Service() {
                                 continue
                             }
                             val recipient = ByteArray(8) { peer.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
-                            val result = sendMessage(recipient, messageId, row.timestamp, body)
+                            if (!deliveryRepo.isDirectClaimActive(row.id, owner, attempt)) continue
+                            val result = sendMessage(recipient, messageId, row.timestamp, body) {
+                                deliveryRepo.isDirectClaimActive(row.id, owner, attempt)
+                            }
                             if (result is SendResult.Queued) {
                                 deliveryRepo.finishDirectAttempt(row.id, owner, attempt, MessageStatus.LOCAL_TRANSPORT_ACCEPTED)
                             }
@@ -446,6 +472,54 @@ class RezvanRadioService : Service() {
                 }
                 delay(1000L)
             }
+        }
+    }
+
+    /**
+     * A native event is peeked, checkpointed, committed to Room, then
+     * removed and checkpointed. Process death at either boundary replays
+     * the same stable ID through Room's idempotent transactions.
+     */
+    private suspend fun reconcileRoomJournal() {
+        val ptr = enginePtr
+        if (ptr == 0L || isDestroyed.get()) return
+        val result = withContext(Dispatchers.IO) {
+            com.rezvani.mesh.MeshCore.nativePeekRoomEvent(ptr)
+        } ?: return
+        if (!withContext(Dispatchers.IO) { saveEngineState() }) return
+        val connection = meshConnection ?: backgroundConnection
+        dispatchIncomingActions(
+            result,
+            null,
+            onMessage = { msg ->
+                val id = msg.protocolMessageId
+                if (id != null) {
+                    val receipt = connection.commitJournaledDirect(msg)
+                    confirmRoomEvent(ptr, false, msg.senderId, id, receipt != null)
+                    if (receipt != null) {
+                        sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
+                    } else {
+                        DiagLogger.ble("Reliable inbound event rejected by Room; no receipt sent")
+                    }
+                }
+            },
+            onAck = { id, peer ->
+                val owner = ownNodeId?.copyOf()
+                if (owner != null) {
+                    val accepted = connection.onMessageAcknowledged(id, peer, owner)
+                    confirmRoomEvent(ptr, true, peer, id, accepted)
+                }
+            }
+        )
+    }
+
+    private suspend fun confirmRoomEvent(ptr: Long, ack: Boolean, peer: ByteArray, id: ByteArray, accepted: Boolean) {
+        if (isDestroyed.get() || enginePtr != ptr) return
+        val custody = withContext(Dispatchers.IO) {
+            com.rezvani.mesh.MeshCore.nativeConfirmRoomEvent(ptr, ack, peer, id, accepted)
+        }
+        if (withContext(Dispatchers.IO) { saveEngineState() } && custody != null && !isDestroyed.get()) {
+            radioController?.let { ActionDispatcher.dispatch(custody, it) }
         }
     }
 
@@ -532,7 +606,8 @@ class RezvanRadioService : Service() {
         recipient: ByteArray,
         protocolMessageId: ByteArray,
         createdAtMs: Long,
-        plaintext: ByteArray
+        plaintext: ByteArray,
+        stillActive: suspend () -> Boolean
     ): SendResult {
         if (enginePtr == 0L || radioController == null) return SendResult.NotReady
         if (protocolMessageId.size != 16) return SendResult.Failed("Invalid persistent message identity")
@@ -549,7 +624,7 @@ class RezvanRadioService : Service() {
                 )
             } ?: return SendResult.Failed("Peer does not yet support reliable delivery or has no session")
             if (!withContext(Dispatchers.IO) { saveEngineState() }) return SendResult.Failed("Cannot persist send state")
-            if (isDestroyed.get()) return SendResult.NotReady
+            if (isDestroyed.get() || !stillActive()) return SendResult.NotReady
             ActionDispatcher.dispatch(result, radio)
         } catch (e: CancellationException) {
             throw e

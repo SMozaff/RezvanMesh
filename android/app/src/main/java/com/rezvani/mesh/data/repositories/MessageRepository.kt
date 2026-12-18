@@ -25,6 +25,8 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
     companion object {
         const val MAX_DIRECT_TEXT_BYTES = 16 * 1024
         const val MAX_PENDING_DIRECT = 1024
+        const val MAX_RECEIPTS = 100_000
+        const val MAX_RECEIPTS_PER_SENDER = 10_000
         fun isNodeId(value: String): Boolean = value.matches(Regex("^[0-9a-f]{16}$")) && value != "0000000000000000"
     }
 
@@ -93,7 +95,8 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             status = MessageStatus.QUEUED,
             protocolMessageId = ProtocolMessageId.generateHex(),
             recipientNodeId = recipientNodeId,
-            deliveryManaged = true
+            deliveryManaged = true,
+            retryStartedAtMs = System.currentTimeMillis()
         )
         messageDao.insert(message)
         message
@@ -123,8 +126,19 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             row.content.isBlank() || row.content.toByteArray(Charsets.UTF_8).size > MAX_DIRECT_TEXT_BYTES) {
             return@withTransaction false
         }
-        messageDao.retryDirect(id, owner) == 1
+        messageDao.retryDirect(id, owner, System.currentTimeMillis()) == 1
     }
+
+    suspend fun expireDirect(owner: String, now: Long) = database.withTransaction {
+        messageDao.normalizeRetryStart(owner, now)
+        messageDao.expireDirect(owner, now, now - DeliveryRetryPolicy.MAX_AGE_MS, DeliveryRetryPolicy.MAX_ATTEMPTS)
+    }
+
+    suspend fun isDirectClaimActive(id: String, owner: String, attempt: Int): Boolean =
+        messageDao.isDirectClaimActive(id, owner, attempt)
+
+    suspend fun cancelDirect(id: String, owner: String): Boolean =
+        isNodeId(owner) && messageDao.cancelDirect(id, owner) == 1
 
     /** A receipt is committed in the same transaction as the first visible row.
      * Its encrypted tombstone survives chat/history deletion, preventing replay
@@ -146,6 +160,12 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
                 (receipt.bodyHash == digest || (receipt.bodyHash == null && existing?.content == content))
             if (matches && receipt.bodyHash == null) messageDao.updateReceipt(receipt.copy(bodyHash = digest))
             return@withTransaction InboundDirectMessageResult(false, receipt.localMessageId, matches)
+        }
+        // Never evict replay tombstones to make room. Fail closed even
+        // for legacy visible rows until a replay-safe receipt can be stored.
+        if (messageDao.receiptCount() >= MAX_RECEIPTS ||
+            messageDao.receiptCountForSender(senderId) >= MAX_RECEIPTS_PER_SENDER) {
+            return@withTransaction InboundDirectMessageResult(false, "", false)
         }
         val existing = messageDao.findBySenderAndProtocolMessageId(senderId, protocolMessageId)
         if (existing != null) {
@@ -246,13 +266,15 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         ackSenderId: String,
         localNodeId: String,
         receivedAtMs: Long = System.currentTimeMillis()
-    ): Boolean = messageDao.markRemoteReceived(
-        protocolMessageId = protocolMessageId,
-        ackSenderId = ackSenderId,
-        localNodeId = localNodeId,
-        receivedAtMs = receivedAtMs,
-        remoteReceivedStatus = MessageStatus.REMOTE_RECEIVED
-    ) > 0
+    ): Boolean = database.withTransaction {
+        messageDao.markRemoteReceived(
+            protocolMessageId = protocolMessageId,
+            ackSenderId = ackSenderId,
+            localNodeId = localNodeId,
+            receivedAtMs = receivedAtMs,
+            remoteReceivedStatus = MessageStatus.REMOTE_RECEIVED
+        ) > 0 || messageDao.hasRemoteReceipt(protocolMessageId, ackSenderId, localNodeId)
+    }
 
     suspend fun updateStatus(messageId: String, status: Int) {
         messageDao.updateStatus(messageId, status)

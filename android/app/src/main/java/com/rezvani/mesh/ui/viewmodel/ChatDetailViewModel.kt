@@ -109,8 +109,22 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun cancelMessage(message: MessageEntity) {
+        viewModelScope.launch {
+            try {
+                val owner = MeshServiceConnection.ownNodeId.value?.joinToString("") { "%02x".format(it) }
+                    ?: return@launch
+                messageRepo.cancelDirect(message.id, owner)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _sendError.value = "Could not cancel scheduled retries."
+            }
+        }
+    }
+
     fun retryMessage(message: MessageEntity) {
-        if (!message.isOutgoing || message.status != MessageStatus.FAILED) return
+        if (!message.isOutgoing || message.status !in listOf(MessageStatus.FAILED, MessageStatus.EXPIRED)) return
         viewModelScope.launch {
             if (_isSending.value) return@launch
             _isSending.value = true
