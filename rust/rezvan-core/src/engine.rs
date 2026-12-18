@@ -3076,8 +3076,8 @@ mod tests {
         exchange_key_announcements(&mut alice, &mut bob);
         // SHA-256("abc") in the cross-language RZM1 framing.
         let mut body = b"RZM1\x02\x00\x00\x00\x03".to_vec();
-        for pair in b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-            .chunks_exact(2)
+        for pair in
+            b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".chunks_exact(2)
         {
             body.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
         }
