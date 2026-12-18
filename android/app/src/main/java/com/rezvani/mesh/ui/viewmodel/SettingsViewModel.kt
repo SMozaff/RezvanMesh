@@ -123,6 +123,41 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         else -> "$bytes B"
     }
 
+    fun exportIdentity(uri: Uri, password: CharArray) {
+        if (_uiState.value.archiveBusy) {
+            password.fill('\u0000')
+            return
+        }
+        _uiState.value = _uiState.value.copy(archiveBusy = true, archiveStatus = null)
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val seed = com.rezvani.mesh.backup.IdentityBackupHelper.loadSeed(context)
+                        ?: error("Identity unavailable")
+                    try {
+                        val node = com.rezvani.mesh.MeshCore.nativeIdentityNodeId(seed)
+                            ?: error("Cannot derive mesh identity")
+                        val output = context.contentResolver.openOutputStream(uri, "w")
+                            ?: error("Cannot open identity archive destination")
+                        output.use { com.rezvani.mesh.backup.IdentityArchive.write(seed, node, password, it) }
+                    } finally {
+                        seed.fill(0)
+                    }
+                }
+                _uiState.value = _uiState.value.copy(archiveStatus = "Encrypted identity file saved. Keep the file and password separate.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.value = _uiState.value.copy(archiveStatus = "Identity export failed. Discard any partial file.")
+            } catch (_: UnsatisfiedLinkError) {
+                _uiState.value = _uiState.value.copy(archiveStatus = "Native identity support is unavailable.")
+            } finally {
+                password.fill('\u0000')
+                _uiState.value = _uiState.value.copy(archiveBusy = false)
+            }
+        }
+    }
+
     fun historyArchive(uri: Uri, password: CharArray, restore: Boolean) {
         if (_uiState.value.archiveBusy) {
             password.fill('\u0000')
