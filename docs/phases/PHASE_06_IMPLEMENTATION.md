@@ -71,3 +71,5 @@ wrapper. The sender displays distinct recipient claims and the subset claiming
 relayed reception, not a census of radio transmissions or intermediate nodes.
 The receipt retry horizon is the 120-second alert lifetime, not indefinite.
 Further independent security review and physical partition tests remain required.
+
+The receipt can also carry the last relay's signed wrapper header and signature. The origin verifies it against the retained original signed alert and counts distinct verified relay identities separately. This establishes that a relay signed a forwarding envelope, not that every physical transmission or complete path was observed.

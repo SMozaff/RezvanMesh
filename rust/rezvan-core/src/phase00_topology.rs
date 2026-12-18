@@ -297,6 +297,7 @@ fn phase06_emergency_receipt_is_distinct_and_multihop() {
     let status: serde_json::Value =
         serde_json::from_slice(&line.engines[0].emergency_receipt_status()).unwrap();
     assert_eq!(status[0]["confirmed"], 1);
+    assert_eq!(status[0]["verifiedRelays"], 1);
     assert!(line.engines[2]
         .build_emergency_receipt(sender, [0; 16])
         .is_empty());

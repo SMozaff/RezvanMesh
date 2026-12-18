@@ -286,7 +286,11 @@ impl MeshEngine {
                         id,
                         message: msg.serialize(),
                         custody: if emergency { None } else { custody.clone() },
-                        custody_receipt: if emergency { None } else { custody_receipt.clone() },
+                        custody_receipt: if emergency {
+                            None
+                        } else {
+                            custody_receipt.clone()
+                        },
                     },
                 );
             } else {
@@ -359,7 +363,11 @@ impl MeshEngine {
             if !event.ack {
                 if let Some(msg) = DecryptedMessage::deserialize(&event.message) {
                     if msg.message_type == 3 {
-                        if let Some(alert) = self.emergency_seen.iter_mut().find(|alert| alert.sender == peer && alert.id == msg.conversation_id) {
+                        if let Some(alert) = self
+                            .emergency_seen
+                            .iter_mut()
+                            .find(|alert| alert.sender == peer && alert.id == msg.conversation_id)
+                        {
                             alert.receipt_due = true;
                         }
                     }
@@ -729,7 +737,7 @@ impl MeshEngine {
             {
                 return (None, Vec::new());
             }
-            return self.process_incoming_with_budget(
+            let result = self.process_incoming_with_budget(
                 inner,
                 rssi,
                 timestamp,
@@ -739,6 +747,15 @@ impl MeshEngine {
                     relay_queue::wrapper_hash(raw_packet),
                 )),
             );
+            if let Some(msg) = &result.0 {
+                if msg.message_type == 3 {
+                    if let Some(alert) = self.emergency_seen.iter_mut().find(|alert| alert.sender == msg.sender_id && alert.id == msg.conversation_id) {
+                        alert.relay_proof = raw_packet[..MeshPacketHeader::SIZE].to_vec();
+                        alert.relay_proof.extend_from_slice(&raw_packet[payload_end..]);
+                    }
+                }
+            }
+            return result;
         }
         if header.packet_type == 0x05 {
             return self.receive_discovery(
@@ -752,7 +769,9 @@ impl MeshEngine {
 
         // Validate emergency semantics before relay admission, not merely UI dispatch.
         if header.packet_type == 0x03 {
-            if self.room_events.len() >= room_journal::MAX_EVENTS { return (None, Vec::new()); }
+            if self.room_events.len() >= room_journal::MAX_EVENTS {
+                return (None, Vec::new());
+            }
             let now = relay_queue::now_secs();
             let Some(alert) =
                 crate::emergency::parse(&raw_packet[MeshPacketHeader::SIZE..payload_end], now)
@@ -782,7 +801,9 @@ impl MeshEngine {
 
         if header.packet_type == crate::emergency::RECEIPT {
             let payload = &raw_packet[MeshPacketHeader::SIZE..payload_end];
-            if !(24..=25).contains(&payload.len()) || payload.get(24).is_some_and(|flag| *flag > 1)
+            if !matches!(payload.len(), 24 | 25 | 123)
+                || payload.get(24).is_some_and(|flag| *flag > 1)
+                || payload.len() == 123 && payload.get(24) != Some(&1)
                 || header.destination == [0; 8]
                 || header.destination == header.originator
                 || header.ttl == 0
@@ -799,6 +820,9 @@ impl MeshEngine {
             let now = relay_queue::now_secs();
             let id: [u8; 16] = payload[..16].try_into().unwrap();
             let expiry = u64::from_be_bytes(payload[16..24].try_into().unwrap());
+            let verified_relay = if header.destination == self.node_id && payload.len() == 123 {
+                self.verify_emergency_relay(id, header.originator, &payload[25..])
+            } else { None };
             let Some(alert) = self.emergency_seen.iter_mut().find(|alert| {
                 alert.sender == header.destination
                     && alert.id == id
@@ -811,12 +835,18 @@ impl MeshEngine {
             // this node. Unrelated receipts cannot consume relay capacity.
             if header.destination == self.node_id {
                 if alert.confirmations.len() >= crate::emergency::MAX_CONFIRMATIONS
-                    || alert.confirmations.contains(&header.originator) {
+                    || alert.confirmations.contains(&header.originator)
+                {
                     return (None, Vec::new());
                 }
                 alert.confirmations.push(header.originator);
                 if payload.get(24) == Some(&1) {
                     alert.relayed_confirmations.push(header.originator);
+                }
+                if let Some(relay) = verified_relay {
+                    if !alert.verified_relays.contains(&relay) {
+                        alert.verified_relays.push(relay);
+                    }
                 }
             } else {
                 if alert.receipt_forward_attempts >= 512 {
@@ -1326,7 +1356,10 @@ impl MeshEngine {
                         sender_id: header.originator,
                         timestamp: alert.created * 1000,
                         message_type: 3,
-                        protocol_message_id: Some(crate::emergency::journal_id(header.originator, alert.id)),
+                        protocol_message_id: Some(crate::emergency::journal_id(
+                            header.originator,
+                            alert.id,
+                        )),
                         content: alert.body.to_vec(),
                     }),
                     Vec::new(),
@@ -1345,10 +1378,8 @@ impl MeshEngine {
                 )
             }
             crate::managed_channel::SYNC | crate::managed_channel::SYNC_ACK => {
-                let actions = self.receive_channel_sync(
-                    header,
-                    &raw_packet[MeshPacketHeader::SIZE..payload_end],
-                );
+                let actions = self
+                    .receive_channel_sync(header, &raw_packet[MeshPacketHeader::SIZE..payload_end]);
                 (None, actions)
             }
             crate::managed_channel::ADVERT => {
@@ -1793,6 +1824,9 @@ impl MeshEngine {
         let mut payload = id.to_vec();
         payload.extend_from_slice(&alert.expires.to_be_bytes());
         payload.push(u8::from(alert.observed_relay));
+        if alert.relay_proof.len() == MeshPacketHeader::SIZE + MESH_PACKET_SIGNATURE_LEN {
+            payload.extend_from_slice(&alert.relay_proof);
+        }
         let packet = self.build_signed_packet(
             crate::emergency::RECEIPT,
             crate::emergency::TTL,
@@ -1811,18 +1845,47 @@ impl MeshEngine {
     /// Room confirmation arms the persisted retry flag before any radio send.
     pub fn drain_emergency_receipts(&mut self) -> Vec<Action> {
         let now = relay_queue::now_secs();
-        if !self.adv_sequence.is_multiple_of(5) || !crate::power::should_advertise(self.power_state) {
+        if !self.adv_sequence.is_multiple_of(5) || !crate::power::should_advertise(self.power_state)
+        {
             return Vec::new();
         }
-        let Some(alert) = self.emergency_seen.iter_mut().filter(|alert| {
-            alert.receipt_due && alert.expires > now && alert.receipt_attempts < 8
-                && self.routing.get_best_route(&alert.sender).is_some()
-        }).min_by_key(|alert| alert.receipt_attempts) else {
+        let Some(alert) = self
+            .emergency_seen
+            .iter_mut()
+            .filter(|alert| {
+                alert.receipt_due
+                    && alert.expires > now
+                    && alert.receipt_attempts < 8
+                    && self.routing.get_best_route(&alert.sender).is_some()
+            })
+            .min_by_key(|alert| alert.receipt_attempts)
+        else {
             return Vec::new();
         };
         alert.receipt_attempts += 1;
         let (sender, id) = (alert.sender, alert.id);
         self.build_emergency_receipt(sender, id)
+    }
+
+    /// Verify the actual last relay's signed wrapper against the original
+    /// signed alert retained in the local encrypted checkpoint.
+    fn verify_emergency_relay(&self, id: MessageId, claimant: NodeId, proof: &[u8]) -> Option<NodeId> {
+        if proof.len() != MeshPacketHeader::SIZE + MESH_PACKET_SIGNATURE_LEN { return None; }
+        let alert = self.emergency_seen.iter().find(|entry| entry.sender == self.node_id && entry.id == id)?;
+        let wrapper = MeshPacketHeader::deserialize(proof)?;
+        let original = MeshPacketHeader::deserialize(&alert.origin_packet)?;
+        if wrapper.packet_type != 0x09 || wrapper.destination != [0; 8]
+            || wrapper.originator == self.node_id || wrapper.originator == claimant
+            || wrapper.ttl == 0 || wrapper.ttl >= original.ttl
+            || wrapper.payload_len as usize != alert.origin_packet.len() {
+            return None;
+        }
+        let key = self.sessions.peer_ed25519_identity(&wrapper.originator)?;
+        if !self.sessions.link_peer_allowed(&wrapper.originator, &key) { return None; }
+        let mut signed = proof[..MeshPacketHeader::SIZE].to_vec();
+        signed.extend_from_slice(&alert.origin_packet);
+        let sig = proof[MeshPacketHeader::SIZE..].try_into().ok()?;
+        self.crypto.verify(&key, &signed, &sig).then_some(wrapper.originator)
     }
 
     pub fn emergency_receipt_status(&self) -> Vec<u8> {
@@ -1836,6 +1899,7 @@ impl MeshEngine {
                     "id": alert.id.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                     "confirmed": alert.confirmations.len(),
                     "relayed": alert.relayed_confirmations.len(),
+                    "verifiedRelays": alert.verified_relays.len(),
                     "expires": alert.expires
                 })
             })
@@ -1895,6 +1959,9 @@ impl MeshEngine {
             return Vec::new();
         }
         let packet = self.build_signed_packet(0x03, crate::emergency::TTL, &[0u8; 8], &payload);
+        if let Some(entry) = self.emergency_seen.last_mut() {
+            entry.origin_packet = packet.clone();
+        }
         vec![Action::SendBlePacket {
             target: crate::action::BROADCAST_TARGET,
             data: packet,
@@ -2030,15 +2097,23 @@ impl MeshEngine {
             .filter(|channel| channel.valid())
             .take(crate::managed_channel::MAX_CHANNELS)
             .collect();
-        self.channel_transitions = state.channel_transitions.into_iter()
-            .filter(|job| job.snapshot.valid() && job.pending.len() <= crate::managed_channel::MAX_MEMBERS)
-            .take(crate::managed_channel::MAX_CHANNELS).collect();
+        self.channel_transitions = state
+            .channel_transitions
+            .into_iter()
+            .filter(|job| {
+                job.snapshot.valid() && job.pending.len() <= crate::managed_channel::MAX_MEMBERS
+            })
+            .take(crate::managed_channel::MAX_CHANNELS)
+            .collect();
         self.emergency_seen = state
             .emergency_seen
             .into_iter()
             .filter(|entry| {
                 entry.expires > now
                     && entry.relayed_confirmations.len() <= crate::emergency::MAX_CONFIRMATIONS
+                    && entry.verified_relays.len() <= crate::emergency::MAX_CONFIRMATIONS
+                    && entry.relay_proof.len() <= MeshPacketHeader::SIZE + MESH_PACKET_SIGNATURE_LEN
+                    && entry.origin_packet.len() <= 1024
                     && entry.confirmations.len() <= crate::emergency::MAX_CONFIRMATIONS
             })
             .take(256)
@@ -2228,9 +2303,9 @@ impl MeshEngine {
                 key: Some(self.crypto.generate_sender_key()),
                 expires: now + LEASE_SECS,
                 left: false,
-                            retired: false,
-                            acknowledged: Vec::new(),
-                            previous_owner: None,
+                retired: false,
+                acknowledged: Vec::new(),
+                previous_owner: None,
             });
             return Some(id.to_be_bytes().to_vec());
         }
@@ -2249,7 +2324,8 @@ impl MeshEngine {
             let key = self.sessions.peer_ed25519_identity(&owner)?;
             let end = token.len() - 64;
             let signature = token[end..].try_into().ok()?;
-            if fingerprint != key || !self.sessions.link_peer_allowed(&owner, &key)
+            if fingerprint != key
+                || !self.sessions.link_peer_allowed(&owner, &key)
                 || rezvan_common::compute_node_id(&key) != owner
                 || !self.crypto.verify(&key, &token[..end], &signature)
             {
@@ -2300,7 +2376,9 @@ impl MeshEngine {
             .position(|channel| channel.meta.id == id)?;
         let mut channel = self.managed_channels[index].clone();
         if op == 5 {
-            if channel.meta.owner == self.node_id { return None; }
+            if channel.meta.owner == self.node_id {
+                return None;
+            }
             channel.key = None;
             channel.left = true;
             self.managed_channels[index] = channel;
@@ -2329,10 +2407,14 @@ impl MeshEngine {
         let peer = if op == 2 || op == 8 {
             let fingerprint: [u8; 32] = data.get(4..36)?.try_into().ok()?;
             let peer = rezvan_common::compute_node_id(&fingerprint);
-            if data.len() != 36 || self.sessions.peer_fingerprint(&peer)? != fingerprint { return None; }
+            if data.len() != 36 || self.sessions.peer_fingerprint(&peer)? != fingerprint {
+                return None;
+            }
             peer
         } else {
-            if data.len() != 12 { return None; }
+            if data.len() != 12 {
+                return None;
+            }
             data.get(4..12)?.try_into().ok()?
         };
         if peer == self.node_id || peer == [0; 8] {
@@ -2350,23 +2432,43 @@ impl MeshEngine {
             let mut tombstone = channel.clone();
             tombstone.key = None;
             tombstone.left = true;
-            self.channel_transitions.push(crate::managed_channel::Transition { snapshot: tombstone, pending: vec![peer] });
+            self.channel_transitions
+                .push(crate::managed_channel::Transition {
+                    snapshot: tombstone,
+                    pending: vec![peer],
+                });
             self.managed_channels[index] = channel;
             return Some(vec![1]);
         }
         if op == 8 {
-            if channel.expires <= now || !channel.members.contains(&peer) || !channel.acknowledged.contains(&peer)
-                || self.channel_transitions.len() >= MAX_CHANNELS { return None; }
+            if channel.expires <= now
+                || !channel.members.contains(&peer)
+                || !channel.acknowledged.contains(&peer)
+                || self.channel_transitions.len() >= MAX_CHANNELS
+            {
+                return None;
+            }
             let key = self.sessions.peer_ed25519_identity(&peer)?;
-            if !self.sessions.link_peer_allowed(&peer, &key) { return None; }
+            if !self.sessions.link_peer_allowed(&peer, &key) {
+                return None;
+            }
             channel.epoch = channel.epoch.checked_add(1)?;
             channel.previous_owner = Some(self.node_id);
             channel.meta.owner = peer;
             channel.key = Some(self.crypto.generate_sender_key());
             channel.expires = now + LEASE_SECS;
             channel.acknowledged.clear();
-            let pending = channel.members.iter().copied().filter(|member| *member != self.node_id).collect();
-            self.channel_transitions.push(crate::managed_channel::Transition { snapshot: channel.clone(), pending });
+            let pending = channel
+                .members
+                .iter()
+                .copied()
+                .filter(|member| *member != self.node_id)
+                .collect();
+            self.channel_transitions
+                .push(crate::managed_channel::Transition {
+                    snapshot: channel.clone(),
+                    pending,
+                });
             self.managed_channels[index] = channel;
             return Some(vec![1]);
         }
@@ -2416,7 +2518,8 @@ impl MeshEngine {
         }
         let mut changed = false;
         for channel in &mut self.managed_channels {
-            if channel.meta.owner == self.node_id && !channel.left
+            if channel.meta.owner == self.node_id
+                && !channel.left
                 && channel.expires <= now.saturating_add(LEASE_SECS / 2)
             {
                 if let Some(epoch) = channel.epoch.checked_add(1) {
@@ -2428,7 +2531,8 @@ impl MeshEngine {
                 }
             }
         }
-        self.channel_transitions.retain(|job| !job.pending.is_empty());
+        self.channel_transitions
+            .retain(|job| !job.pending.is_empty());
         let mut candidates = Vec::new();
         for channel in &self.managed_channels {
             if channel.meta.owner == self.node_id && (!channel.left || channel.retired) {
@@ -2446,7 +2550,11 @@ impl MeshEngine {
         }
         let mut actions = Vec::new();
         if changed {
-            actions.push(Action::DiagLog { tag: "CHANNEL".into(), level: 1, message: "Owner lease refreshed".into() });
+            actions.push(Action::DiagLog {
+                tag: "CHANNEL".into(),
+                level: 1,
+                message: "Owner lease refreshed".into(),
+            });
         }
         if candidates.is_empty() || !self.adv_sequence.is_multiple_of(3) {
             return actions;
@@ -2455,15 +2563,25 @@ impl MeshEngine {
             let index = self.channel_sync_cursor % candidates.len();
             self.channel_sync_cursor = self.channel_sync_cursor.wrapping_add(1);
             let (mut channel, peer) = candidates[index].clone();
-            let Some(key) = self.sessions.peer_ed25519_identity(&peer) else { continue; };
-            if !self.sessions.link_peer_allowed(&peer, &key) || self.routing.get_best_route(&peer).is_none() {
+            let Some(key) = self.sessions.peer_ed25519_identity(&peer) else {
+                continue;
+            };
+            if !self.sessions.link_peer_allowed(&peer, &key)
+                || self.routing.get_best_route(&peer).is_none()
+            {
                 continue;
             }
             channel.acknowledged.clear();
-            let Ok(plain) = serde_json::to_vec(&channel) else { continue; };
+            let Ok(plain) = serde_json::to_vec(&channel) else {
+                continue;
+            };
             let Ok(cipher) = self.sessions.encrypt(&peer, &plain) else {
                 // A failed ratchet operation still needs a checkpoint.
-                actions.push(Action::DiagLog { tag: "CHANNEL".into(), level: 1, message: "Channel sync deferred".into() });
+                actions.push(Action::DiagLog {
+                    tag: "CHANNEL".into(),
+                    level: 1,
+                    message: "Channel sync deferred".into(),
+                });
                 break;
             };
             actions.push(self.channel_control_action(SYNC, peer, &cipher));
@@ -2474,7 +2592,9 @@ impl MeshEngine {
 
     fn channel_control_action(&mut self, kind: u8, peer: NodeId, payload: &[u8]) -> Action {
         let data = self.build_signed_packet(kind, 8, &peer, payload);
-        let target = MeshPacketHeader::deserialize(&data).map(|h| h.next_hop).unwrap_or(peer);
+        let target = MeshPacketHeader::deserialize(&data)
+            .map(|h| h.next_hop)
+            .unwrap_or(peer);
         Action::SendBlePacket { target, data }
     }
 
@@ -2484,18 +2604,30 @@ impl MeshEngine {
             return Vec::new();
         }
         let sender = header.originator;
-        let Some(key) = self.sessions.peer_ed25519_identity(&sender) else { return Vec::new(); };
+        let Some(key) = self.sessions.peer_ed25519_identity(&sender) else {
+            return Vec::new();
+        };
         if !self.sessions.link_peer_allowed(&sender, &key) {
             return Vec::new();
         }
-        let checkpoint = || Action::DiagLog { tag: "CHANNEL".into(), level: 1, message: "Channel sync processed".into() };
+        let checkpoint = || Action::DiagLog {
+            tag: "CHANNEL".into(),
+            level: 1,
+            message: "Channel sync processed".into(),
+        };
         if header.packet_type == SYNC_ACK {
-            if payload.len() != 12 { return Vec::new(); }
+            if payload.len() != 12 {
+                return Vec::new();
+            }
             let id = u32::from_be_bytes(payload[..4].try_into().unwrap());
             let epoch = u64::from_be_bytes(payload[4..].try_into().unwrap());
             for channel in &mut self.managed_channels {
-                if channel.meta.id == id && channel.epoch == epoch && channel.meta.owner == self.node_id
-                    && channel.members.contains(&sender) && !channel.acknowledged.contains(&sender) {
+                if channel.meta.id == id
+                    && channel.epoch == epoch
+                    && channel.meta.owner == self.node_id
+                    && channel.members.contains(&sender)
+                    && !channel.acknowledged.contains(&sender)
+                {
                     channel.acknowledged.push(sender);
                 }
             }
@@ -2506,11 +2638,19 @@ impl MeshEngine {
             }
             return vec![checkpoint()];
         }
-        let Ok(plain) = self.sessions.decrypt(&sender, payload) else { return vec![checkpoint()]; };
-        let Ok(mut incoming) = serde_json::from_slice::<Channel>(&plain) else { return vec![checkpoint()]; };
+        let Ok(plain) = self.sessions.decrypt(&sender, payload) else {
+            return vec![checkpoint()];
+        };
+        let Ok(mut incoming) = serde_json::from_slice::<Channel>(&plain) else {
+            return vec![checkpoint()];
+        };
         incoming.acknowledged.clear();
         let now = relay_queue::now_secs();
-        let Some(current) = self.managed_channels.iter_mut().find(|c| c.meta.id == incoming.meta.id) else {
+        let Some(current) = self
+            .managed_channels
+            .iter_mut()
+            .find(|c| c.meta.id == incoming.meta.id)
+        else {
             // Initial invitations still require independent fingerprint approval.
             return vec![checkpoint()];
         };
@@ -2518,27 +2658,41 @@ impl MeshEngine {
             return vec![checkpoint()];
         }
         let transfer = incoming.previous_owner == Some(sender) && incoming.meta.owner != sender;
-        let authorized = current.meta.owner == sender
-            && (incoming.meta.owner == sender || transfer);
-        let duplicate_transfer = transfer && current.meta.owner == incoming.meta.owner
-            && current.previous_owner == Some(sender) && current.epoch >= incoming.epoch;
+        let authorized =
+            current.meta.owner == sender && (incoming.meta.owner == sender || transfer);
+        let duplicate_transfer = transfer
+            && current.meta.owner == incoming.meta.owner
+            && current.previous_owner == Some(sender)
+            && current.epoch >= incoming.epoch;
         if !authorized && !duplicate_transfer {
             return vec![checkpoint()];
         }
         if authorized {
-            if current.retired && !incoming.retired { return vec![checkpoint()]; }
-            if incoming.epoch < current.epoch || current.left && !current.retired && !incoming.left {
+            if current.retired && !incoming.retired {
                 return vec![checkpoint()];
             }
-            let revoked = incoming.left && incoming.key.is_none() && !incoming.members.contains(&self.node_id);
-            let expired_transfer = transfer && incoming.members.contains(&self.node_id) && incoming.key.is_some();
-            if !incoming.retired && !revoked && ((!incoming.active_for(&self.node_id, now) && !expired_transfer)
-                || incoming.expires > now + LEASE_SECS + 30) {
+            if incoming.epoch < current.epoch || current.left && !current.retired && !incoming.left
+            {
+                return vec![checkpoint()];
+            }
+            let revoked = incoming.left
+                && incoming.key.is_none()
+                && !incoming.members.contains(&self.node_id);
+            let expired_transfer =
+                transfer && incoming.members.contains(&self.node_id) && incoming.key.is_some();
+            if !incoming.retired
+                && !revoked
+                && ((!incoming.active_for(&self.node_id, now) && !expired_transfer)
+                    || incoming.expires > now + LEASE_SECS + 30)
+            {
                 return vec![checkpoint()];
             }
             if incoming.epoch == current.epoch {
-                if incoming.key != current.key || incoming.members != current.members
-                    || incoming.meta.owner != current.meta.owner || incoming.retired != current.retired {
+                if incoming.key != current.key
+                    || incoming.members != current.members
+                    || incoming.meta.owner != current.meta.owner
+                    || incoming.retired != current.retired
+                {
                     return vec![checkpoint()];
                 }
             } else {
