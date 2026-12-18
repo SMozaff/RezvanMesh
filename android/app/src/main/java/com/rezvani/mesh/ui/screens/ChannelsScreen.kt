@@ -47,11 +47,11 @@ fun ChannelsScreen(
                         Text(channel.description)
                         Text("Owner: ${channel.owner}")
                         Text("${if (channel.isPrivate) "Private" else "Public"} · epoch ${channel.epoch} · " +
-                            if (channel.joined) "${channel.members} authorized members" else "Invitation or updated epoch required")
+                            if (channel.retired) "Retired" else if (channel.joined) "${channel.members} authorized members" else "Invitation or updated epoch required")
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (channel.joined) TextButton(onClick = { onChannelClick(channel.id, channel.name) }) { Text("Open") }
                             if (channel.isOwner) TextButton(onClick = { peer = ""; grant = ""; manage = channel }) { Text("Manage") }
-                            if (channel.joined || channel.isOwner) TextButton(onClick = { leaving = channel }) { Text("Leave") }
+                            if (channel.joined && !channel.isOwner) TextButton(onClick = { leaving = channel }) { Text("Leave") }
                         }
                     }
                 }
@@ -62,13 +62,26 @@ fun ChannelsScreen(
         AlertDialog(onDismissRequest = { manage = null; grant = "" }, title = { Text("Manage ${channel.name}") },
             text = {
                 Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Add or refresh a member using their verified Node ID. Adding or removing a member rotates the epoch; send updated invitations to remaining members.")
-                    OutlinedTextField(peer, { peer = it.take(16); grant = "" }, label = { Text("Recipient Node ID") })
+                    Text("Compare the full Ed25519 public key independently. Existing members receive refreshed epochs automatically. Initial invitations still require explicit acceptance.")
+                    OutlinedTextField(peer, { peer = it.take(64); grant = "" }, label = { Text("Recipient full Ed25519 public key") })
                     Row {
                         TextButton(enabled = !busy, onClick = { viewModel.grant(channel.id, peer) { grant = it } }) { Text("Issue grant") }
                         TextButton(enabled = !busy, onClick = { grant = ""; viewModel.revoke(channel.id, peer) }) { Text("Revoke") }
                     }
                     TextButton(enabled = !busy, onClick = { grant = ""; viewModel.rotate(channel.id) }) { Text("Rotate epoch") }
+                    Text("Current epoch confirmed by ${channel.synced} peers.")
+                    var confirmTransfer by remember { mutableStateOf(false) }
+                    var confirmRetire by remember { mutableStateOf(false) }
+                    TextButton(enabled = !busy, onClick = { confirmTransfer = true }) { Text("Transfer ownership") }
+                    if (confirmTransfer) {
+                        Text("Transfer authority to the verified, synchronized member? You will remain a member.")
+                        TextButton(onClick = { viewModel.transfer(channel.id, peer); confirmTransfer = false }) { Text("Confirm transfer") }
+                    }
+                    TextButton(enabled = !busy, onClick = { confirmRetire = true }) { Text("Retire channel") }
+                    if (confirmRetire) {
+                        Text("Retirement permanently disables this channel; previously received messages remain.")
+                        TextButton(onClick = { viewModel.retire(channel.id); confirmRetire = false }) { Text("Confirm retirement") }
+                    }
                     if (grant.isNotEmpty()) SelectionContainer { Text(grant, style = MaterialTheme.typography.bodySmall) }
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }

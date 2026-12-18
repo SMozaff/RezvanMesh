@@ -15,7 +15,7 @@ import java.nio.ByteBuffer
 data class ManagedChannelView(
     val id: Int, val name: String, val description: String, val isPrivate: Boolean,
     val owner: String, val epoch: Long, val members: Int, val joined: Boolean,
-    val isOwner: Boolean
+    val isOwner: Boolean, val retired: Boolean, val synced: Int
 )
 
 class ChannelsViewModel(application: Application) : AndroidViewModel(application) {
@@ -46,7 +46,7 @@ class ChannelsViewModel(application: Application) : AndroidViewModel(application
             val item = list.getJSONObject(index)
             ManagedChannelView(item.getInt("id"), item.getString("name"), item.getString("description"),
                 item.getBoolean("private"), item.getString("owner"), item.getLong("epoch"),
-                item.getInt("members"), item.getBoolean("joined"), item.getBoolean("isOwner"))
+                item.getInt("members"), item.getBoolean("joined"), item.getBoolean("isOwner"), item.optBoolean("retired"), item.optInt("synced"))
         }
     }
 
@@ -71,31 +71,37 @@ class ChannelsViewModel(application: Application) : AndroidViewModel(application
         runCommand(1, data) { done() }
     }
 
-    private fun nodeId(hex: String): ByteArray? {
+    private fun fingerprint(hex: String): ByteArray? {
         val clean = hex.trim()
-        if (!clean.matches(Regex("[0-9a-fA-F]{16}"))) {
-            _error.value = "Enter the 16-character mesh Node ID."
+        if (!clean.matches(Regex("[0-9a-fA-F]{64}"))) {
+            _error.value = "Compare and enter the full 64-character Ed25519 public key."
             return null
         }
-        return ByteArray(8) { clean.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        return ByteArray(32) { clean.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     }
 
     private fun idBytes(id: Int) = ByteBuffer.allocate(4).putInt(id).array()
     fun grant(id: Int, peer: String, done: (String) -> Unit) {
-        val node = nodeId(peer) ?: return
+        val node = fingerprint(peer) ?: return
         runCommand(2, idBytes(id) + node) { done(Base64.encodeToString(it, Base64.NO_WRAP)) }
     }
     fun revoke(id: Int, peer: String) {
-        val node = nodeId(peer) ?: return
+        val key = fingerprint(peer) ?: return
+        val node = java.security.MessageDigest.getInstance("SHA-256").digest(key).copyOf(8)
         runCommand(3, idBytes(id) + node)
     }
     fun accept(owner: String, token: String, done: () -> Unit) {
-        val node = nodeId(owner) ?: return
+        val node = fingerprint(owner) ?: return
         if (token.length > 22000) { _error.value = "Invitation too large."; return }
         val bytes = runCatching { Base64.decode(token.trim(), Base64.DEFAULT) }.getOrNull()
-        if (bytes == null || bytes.size > 16376) { _error.value = "Invalid invitation."; return }
+        if (bytes == null || bytes.size > 16352) { _error.value = "Invalid invitation."; return }
         runCommand(4, node + bytes) { done() }
     }
     fun leave(id: Int) = runCommand(5, idBytes(id))
     fun rotate(id: Int) = runCommand(6, idBytes(id))
+    fun retire(id: Int) = runCommand(7, idBytes(id))
+    fun transfer(id: Int, peer: String) {
+        val key = fingerprint(peer) ?: return
+        runCommand(8, idBytes(id) + key)
+    }
 }

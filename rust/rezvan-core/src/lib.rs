@@ -281,7 +281,12 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDrainRelayQueue(
     _class: JClass,
     core_ptr: jlong,
 ) -> jbyteArray {
-    let Some(actions) = with_engine(core_ptr, |engine| engine.drain_relay_queue()) else {
+    let Some(actions) = with_engine(core_ptr, |engine| {
+        let mut actions = engine.drain_relay_queue();
+        actions.extend(engine.drain_channel_sync());
+        actions.extend(engine.drain_emergency_receipts());
+        actions
+    }) else {
         return std::ptr::null_mut();
     };
     if actions.is_empty() {

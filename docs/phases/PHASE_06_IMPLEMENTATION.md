@@ -46,3 +46,30 @@ not proof of human reading or total recipient population. No guaranteed delivery
 no durable broadcast outbox or receipt retransmission after process death. Device clock integrity and physical tests remain required.
 
 Phase 06 is an implementation increment, not a release qualification result.
+
+
+## Follow-up: durable synchronization and crash recovery
+
+The native desired-state pump reconstructs membership sync work from the
+encrypted checkpoint. It rotates owner leases before expiry, sends only
+pairwise-encrypted signed unicast snapshots to known members, and records
+signed per-epoch acknowledgments. Initial invitations still require explicit
+out-of-band comparison of the full 32-byte Ed25519 public key (64 hex digits).
+A locally left channel is not silently rejoined. Retirement preserves a
+keyless tombstone; revocation schedules a keyless update to the removed peer.
+Ownership transfer is initiated by the current owner to a fingerprint-checked
+member that confirmed the current epoch; the former owner remains a member
+and persists the transfer snapshot until recipients acknowledge it.
+Transfer propagation depends on the former owner becoming reachable again;
+no distributed consensus or guaranteed owner failover is claimed.
+
+Emergency alert storage uses the native Room journal with a domain-separated
+ID. A successful Room insert arms a persisted receipt retry flag; the bounded
+worker retries up to eight times before alert expiry. Confirmation packets
+include a signed observation flag for alerts received through a verified relay
+wrapper. The sender displays distinct recipient claims and the subset claiming
+relayed reception, not a census of radio transmissions or intermediate nodes.
+The receipt retry horizon is the 120-second alert lifetime, not indefinite.
+Further independent security review and physical partition tests remain required.
+
+The receipt can also carry the last relay's signed wrapper header and signature. The origin verifies it against the retained original signed alert and counts distinct verified relay identities separately. This establishes that a relay signed a forwarding envelope, not that every physical transmission or complete path was observed.

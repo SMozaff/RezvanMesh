@@ -56,7 +56,7 @@ class EmergencyViewModel(application: Application) : AndroidViewModel(applicatio
                     val counts = (0 until statuses.length()).map { index ->
                         val item = statuses.getJSONObject(index)
                         val confirmed = item.getInt("confirmed")
-                        "${item.getString("id").take(8)}: ${if (confirmed >= 64) "64+ (cap)" else confirmed.toString()} confirmed"
+                        "${item.getString("id").take(8)}: ${if (confirmed >= 64) "64+ (cap)" else confirmed.toString()} confirmed, ${item.optInt("relayed")} via relay, ${item.optInt("verifiedRelays")} distinct signed relay proofs"
                     }
                     val summary = if (counts.isEmpty()) "No active local alert receipt window."
                         else "Active local alerts (ID prefix): " + counts.joinToString("; ")

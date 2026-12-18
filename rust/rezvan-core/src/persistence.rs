@@ -77,6 +77,8 @@ pub struct PersistedEngineState {
     pub emergency_seen: Vec<crate::emergency::Seen>,
     #[serde(default)]
     pub managed_channels: Vec<crate::managed_channel::Channel>,
+    #[serde(default)]
+    pub channel_transitions: Vec<crate::managed_channel::Transition>,
 }
 
 #[derive(Debug)]

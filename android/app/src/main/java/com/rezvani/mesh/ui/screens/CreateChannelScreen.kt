@@ -48,10 +48,10 @@ fun CreateChannelScreen(
                 enabled = !busy && name.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Create channel") }
             HorizontalDivider()
             Text("Accept owner invitation", style = MaterialTheme.typography.titleMedium)
-            Text("Compare the owner's Node ID independently before accepting. Only the intended recipient can decrypt the invitation.")
-            OutlinedTextField(owner, { owner = it.take(16) }, label = { Text("Verified owner Node ID") }, modifier = Modifier.fillMaxWidth())
+            Text("Compare the owner's full Ed25519 public key independently before accepting. Only the intended recipient can decrypt the invitation.")
+            OutlinedTextField(owner, { owner = it.take(64) }, label = { Text("Verified owner full Ed25519 public key") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(token, { token = it.take(22000) }, label = { Text("Encrypted invitation") }, modifier = Modifier.fillMaxWidth(), maxLines = 5)
-            Button(onClick = { viewModel.accept(owner, token, onChannelCreated) }, enabled = !busy && owner.length == 16 && token.isNotBlank(),
+            Button(onClick = { viewModel.accept(owner, token, onChannelCreated) }, enabled = !busy && owner.length == 64 && token.isNotBlank(),
                 modifier = Modifier.fillMaxWidth()) { Text("Accept invitation") }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
