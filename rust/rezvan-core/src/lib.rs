@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 mod action;
+mod contact_qr;
 mod emergency;
 mod engine;
 mod managed_channel;
@@ -702,6 +703,64 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeIdentityNodeId(
     );
     let node_id = rezvan_common::compute_node_id(&identity.public_ed25519);
     vec_to_jbytearray(&mut env, &node_id).unwrap_or(std::ptr::null_mut())
+}
+
+/// Produce a signed public contact card without initializing mutable state.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeIdentityContactCard(
+    mut env: JNIEnv,
+    _class: JClass,
+    seed: JByteArray,
+) -> jbyteArray {
+    let Ok(seed) = jbytearray_to_array::<32>(&mut env, &seed) else {
+        return std::ptr::null_mut();
+    };
+    let identity = rezvan_crypto::CryptoProvider::generate_identity(
+        &rezvan_crypto::SodiumCryptoProvider,
+        &seed,
+    );
+    vec_to_jbytearray(&mut env, &contact_qr::encode(&identity)).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeVerifyContactCard(
+    mut env: JNIEnv,
+    _class: JClass,
+    card: JByteArray,
+) -> jboolean {
+    let Ok(card) = jbytearray_to_array::<{ contact_qr::SIZE }>(&mut env, &card) else {
+        return 0;
+    };
+    contact_qr::verify(&card).is_some() as jboolean
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativePinContactCard(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    card: JByteArray,
+) -> jboolean {
+    let Ok(card) = jbytearray_to_array::<{ contact_qr::SIZE }>(&mut env, &card) else {
+        return 0;
+    };
+    with_engine(core_ptr, |engine| engine.pin_contact_card(&card)).unwrap_or(false) as jboolean
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeContactPin(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    peer: JByteArray,
+) -> jbyteArray {
+    let Ok(peer) = jbytearray_to_array::<8>(&mut env, &peer) else {
+        return std::ptr::null_mut();
+    };
+    let Some(Some(key)) = with_engine(core_ptr, |engine| engine.contact_pin(&peer)) else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &key).unwrap_or(std::ptr::null_mut())
 }
 
 /// Diagnostics-only: dump the routing table so the app can show it in the

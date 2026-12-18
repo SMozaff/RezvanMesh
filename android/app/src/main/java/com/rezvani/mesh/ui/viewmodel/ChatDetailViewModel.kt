@@ -38,7 +38,7 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
     private val _sendError = MutableStateFlow<String?>(null)
     val sendError: StateFlow<String?> = _sendError.asStateFlow()
 
-    data class IdentityInfo(val fingerprint: String?, val changed: Boolean, val verified: Boolean)
+    data class IdentityInfo(val fingerprint: String?, val changed: Boolean, val verified: Boolean, val pending: Boolean = false)
     private val _identity = MutableStateFlow(IdentityInfo(null, false, false))
     val identity = _identity.asStateFlow()
     private val identityPrefs = application.getSharedPreferences("peer_identity_verification", android.content.Context.MODE_PRIVATE)
@@ -52,8 +52,11 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
         val peer = peerBytes(id) ?: return
         val info = MeshServiceConnection.activeService?.peerIdentity(peer) ?: (null to false)
         val fingerprint = info.first?.joinToString("") { "%02x".format(it) }
-        _identity.value = IdentityInfo(fingerprint, info.second,
-            fingerprint != null && identityPrefs.getString(id, null) == fingerprint && !info.second)
+        val expected = MeshServiceConnection.activeService?.peerContactPin(peer)?.joinToString("") { "%02x".format(it) }
+            ?: identityPrefs.getString(id, null)
+        val changed = info.second || (fingerprint != null && expected != null && expected != fingerprint)
+        _identity.value = IdentityInfo(fingerprint, changed,
+            fingerprint != null && expected == fingerprint && !changed, expected != null && fingerprint == null && !changed)
     }
 
     /** User confirms the full fingerprint through an independent channel. */

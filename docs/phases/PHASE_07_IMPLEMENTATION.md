@@ -30,6 +30,13 @@
 - Explicit playback uses reassembled, hash-verified bytes via Android MediaDataSource, without a plaintext playback file. Android decoder failure is reported; playback stops on screen exit. No PTT/emergency broadcast semantics.
 - Recording and playback require physical Android qualification; format and device interoperability not yet established.
 
+## Increment 5: contact verification, media archive and retention
+
+- RZQ1 contact cards contain magic, canonical NodeId, full Ed25519 public key and signature. Native verification rejects malformed cards and invalid signatures. Explicit confirmation pins the expected signing key in encrypted persisted native session state before discovery; conflicting announced keys and link proofs are rejected. Verified UI status additionally requires the authenticated peer key to match. Legacy ID QR remains unverified. A self-signed card is not proof of human identity or liveness.
+- RZH2 password-encrypted logical history includes text, single media and complete digest-verified multipart groups, plus all replay tombstones. RZH1 text archives remain readable. Restoration is additive and same-identity only, validates typed digests and complete groups, honors capacity and local deletion, rejects partial local overlaps and never restores executable outbox or ratchet state. Incomplete media bodies are excluded; their receipts remain.
+- Explicit 30-day cleanup removes whole inactive multipart groups, preserves active outbound transfers and retains receipts. Optional automatic cleanup (default off) runs hourly while the radio worker is active and only removes old incomplete/failed groups; restored and completed media are preserved. Freed Room capacity is reusable; physical DB file shrink is not guaranteed. Settings expose media row usage including reservations.
+- Fix unread flow to exclude hidden chunks. Independent protocol review and physical qualification remain mandatory.
+
 ## Not complete
 
-Physical voice capture/playback qualification and format validation, larger-than-512-KiB transfer support, contact QR and history retention integration remain open. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.
+Physical voice capture/playback qualification and format validation, larger-than-512-KiB transfer support, independent verification and hardware qualification remain open. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.

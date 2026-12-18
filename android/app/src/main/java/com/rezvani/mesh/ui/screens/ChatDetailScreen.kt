@@ -109,7 +109,7 @@ fun ChatDetailScreen(
         AlertDialog(onDismissRequest = { showIdentity = false },
             title = { Text("Peer identity") },
             text = { Column {
-                Text(if (identity.changed) "Identity changed. Communication is blocked." else if (identity.verified) "Verified" else "Unverified")
+                Text(if (identity.changed) "Identity changed. Communication is blocked." else if (identity.verified) "Verified" else if (identity.pending) "Pinned; awaiting authenticated discovery" else "Unverified")
                 Text(identity.fingerprint ?: "Signing key unavailable")
                 Text("Compare the full fingerprint with your contact through a trusted channel.")
             } },

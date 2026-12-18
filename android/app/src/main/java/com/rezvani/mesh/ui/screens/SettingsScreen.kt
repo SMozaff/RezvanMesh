@@ -82,7 +82,7 @@ fun SettingsScreen(
             title = { Text(when (archiveMode) { 3 -> "Export encrypted identity"; 1 -> "Export encrypted history"; else -> "Restore encrypted history" }) },
             text = {
                 Column {
-                    Text(if (archiveMode == 3) "This file contains your encrypted identity seed. Anyone with the file and password can impersonate you. Restore on a fresh installation only; do not use the identity on both devices." else "Direct text history and receipt records only. Restore requires the same mesh identity. Keys, live sessions and automatic retransmission are excluded.")
+                    Text(if (archiveMode == 3) "This file contains your encrypted identity seed. Anyone with the file and password can impersonate you. Restore on a fresh installation only; do not use the identity on both devices." else "Direct text, complete media and receipt records. Restore requires the same mesh identity. Incomplete transfers, keys, live sessions and automatic retransmission are excluded.")
                     OutlinedTextField(
                         value = archivePassword,
                         onValueChange = { archivePassword = it.take(256) },
@@ -256,7 +256,7 @@ fun SettingsScreen(
                 SettingsItem(
                     icon = Icons.Default.Storage,
                     title = "Export encrypted history",
-                    subtitle = "Password-protected direct messages and receipt history",
+                    subtitle = "Password-protected text, complete media and receipt history",
                     onClick = { if (!uiState.archiveBusy) archiveMode = 1 }
                 )
                 SettingsItem(
@@ -265,6 +265,19 @@ fun SettingsScreen(
                     subtitle = "Add missing history without replacing existing records",
                     onClick = { if (!uiState.archiveBusy) archiveMode = 2 }
                 )
+                SettingsItem(
+                    icon = Icons.Default.Storage,
+                    title = "Media capacity",
+                    subtitle = uiState.mediaUsage?.let { "$it / ${MessageRepository.MAX_MEDIA_ROWS} rows including reserved chunks" } ?: "Unavailable"
+                )
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Expire incomplete transfers")
+                        Text("Automatically reclaim failed or incomplete groups after 30 days; delivered files and receipts are kept.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = uiState.autoExpireIncompleteMedia, onCheckedChange = viewModel::setAutoExpireIncompleteMedia)
+                }
                 uiState.archiveStatus?.let { Text(it, modifier = Modifier.padding(16.dp)) }
                 if (uiState.archiveBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 SettingsItem(
@@ -432,7 +445,7 @@ fun SettingsScreen(
     if (showClearDataDialog) {
         ConfirmationDialog(
             title = stringResource(R.string.clear_old_messages),
-            message = stringResource(R.string.clear_messages_confirmation),
+            message = "Remove messages and entire inactive transfer groups older than 30 days? Active outgoing transfers and replay receipts are retained.",
             confirmText = stringResource(R.string.clear),
             cancelText = stringResource(R.string.cancel),
             onConfirm = { viewModel.clearOldMessages(); showClearDataDialog = false },

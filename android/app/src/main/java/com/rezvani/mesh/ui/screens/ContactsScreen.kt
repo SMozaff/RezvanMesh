@@ -23,6 +23,10 @@ import com.rezvani.mesh.data.Contact
 import com.rezvani.mesh.data.ContactsRepository
 import com.rezvani.mesh.ui.components.ConfirmationDialog
 import com.rezvani.mesh.utils.BarcodeUtils
+import com.rezvani.mesh.utils.ContactQr
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -40,13 +44,18 @@ fun ContactsScreen(
     val ownNodeId by MeshServiceConnection.ownNodeId.collectAsState()
     val ownNodeIdHex = ownNodeId?.joinToString("") { "%02x".format(it) }.orEmpty()
 
+    val scope = rememberCoroutineScope()
+    var scannedCard by remember { mutableStateOf<ContactQr.Card?>(null) }
+    var confirmCard by remember { mutableStateOf(false) }
+    var savingCard by remember { mutableStateOf(false) }
+    var ownQr by remember { mutableStateOf<String?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showOwnQr by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showScanError by remember { mutableStateOf<String?>(null) }
     var newContactName by remember { mutableStateOf("") }
     var manualNodeId by remember { mutableStateOf("") }
-    val validNodeId = remember(manualNodeId) { manualNodeId.matches(Regex("^[0-9A-Fa-f]{16}$")) }
+    val validNodeId = remember(manualNodeId, ownNodeIdHex) { manualNodeId.matches(Regex("^[0-9A-Fa-f]{16}$")) && manualNodeId != ownNodeIdHex && manualNodeId != "0000000000000000" }
     var selectedContacts by remember { mutableStateOf<Set<String>>(emptySet()) }
     val isInSelectionMode = selectedContacts.isNotEmpty()
 
@@ -64,13 +73,26 @@ fun ContactsScreen(
     LaunchedEffect(scanResult) {
         val scanned = scanResult?.trim()
         if (scanned != null) {
-            if (scanned.matches(Regex("^[0-9A-Fa-f]{16}$"))) {
+            scannedCard = null
+            confirmCard = false
+            val card = ContactQr.parse(scanned)
+            if (card != null && card.nodeId != ownNodeIdHex) {
+                scannedCard = card
+                manualNodeId = card.nodeId
+                showAddDialog = true
+            } else if (scanned.matches(Regex("^[0-9A-Fa-f]{16}$"))) {
                 manualNodeId = scanned.lowercase()
                 showAddDialog = true
             } else {
-                showScanError = context.getString(R.string.invalid_contact_qr, scanned)
+                showScanError = "Invalid contact QR: signature, identity or format rejected."
             }
         }
+    }
+
+    LaunchedEffect(showOwnQr, ownNodeIdHex) {
+        ownQr = if (showOwnQr) withContext(Dispatchers.IO) {
+            runCatching { ContactQr.own(context, ownNodeIdHex) }.getOrNull()
+        } else null
     }
 
     Scaffold(
@@ -184,7 +206,7 @@ fun ContactsScreen(
     // Add contact dialog
     if (showAddDialog) {
         AlertDialog(
-            onDismissRequest = { showAddDialog = false; newContactName = ""; manualNodeId = "" },
+            onDismissRequest = { if (!savingCard) { showAddDialog = false; newContactName = ""; manualNodeId = ""; scannedCard = null; confirmCard = false } },
             title = { Text(stringResource(R.string.add_contact)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -194,6 +216,7 @@ fun ContactsScreen(
                         modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
                         value = manualNodeId,
+                        readOnly = scannedCard != null,
                         onValueChange = {
                             manualNodeId = it.lowercase().filter { c ->
                                 c.isDigit() || c in 'a'..'f'
@@ -204,6 +227,14 @@ fun ContactsScreen(
                         supportingText = if (manualNodeId.isNotEmpty() && !validNodeId)
                             { { Text(stringResource(R.string.node_id_validation)) } } else null,
                         modifier = Modifier.fillMaxWidth())
+                    scannedCard?.let { card ->
+                        Text("Signed identity key: ${card.fingerprint}", style = MaterialTheme.typography.bodySmall)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = confirmCard, onCheckedChange = { confirmCard = it }, enabled = !savingCard)
+                            Text("I obtained this card from the intended contact through a trusted channel.")
+                        }
+                        Text("Verified status requires a matching authenticated mesh announcement. This QR does not prove a person's identity or liveness.")
+                    }
                     if (manualNodeId.isEmpty()) {
                         TextButton(onClick = { showAddDialog = false; onScanQr() }) {
                             Icon(Icons.Default.QrCodeScanner, null, Modifier.size(16.dp))
@@ -216,17 +247,41 @@ fun ContactsScreen(
             confirmButton = {
                 Button(onClick = {
                     if (newContactName.isNotBlank() && validNodeId) {
-                        repository.addContact(Contact(newContactName, manualNodeId))
-                        newContactName = ""
-                        manualNodeId = ""
-                        showAddDialog = false
+                        val card = scannedCard
+                        val name = newContactName
+                        val node = manualNodeId
+                        if (card == null) {
+                            repository.addContact(Contact(name, node))
+                            newContactName = ""
+                            manualNodeId = ""
+                            showAddDialog = false
+                        } else if (confirmCard && !savingCard) {
+                            savingCard = true
+                            scope.launch {
+                                try {
+                                    val pinned = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            MeshServiceConnection.activeService?.pinContactCard(card.wire) == true
+                                        }.getOrDefault(false)
+                                    }
+                                    if (pinned) {
+                                        repository.addContact(Contact(name, node))
+                                        newContactName = ""
+                                        manualNodeId = ""
+                                        scannedCard = null
+                                        confirmCard = false
+                                        showAddDialog = false
+                                    } else showScanError = "Identity pin failed. Start the mesh or resolve the existing key conflict explicitly."
+                                } finally { savingCard = false }
+                            }
+                        }
                     }
-                }, enabled = newContactName.isNotBlank() && validNodeId) {
+                }, enabled = newContactName.isNotBlank() && validNodeId && !savingCard && (scannedCard == null || confirmCard)) {
                     Text(stringResource(R.string.save))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAddDialog = false; newContactName = ""; manualNodeId = "" }) {
+                TextButton(enabled = !savingCard, onClick = { showAddDialog = false; newContactName = ""; manualNodeId = ""; scannedCard = null; confirmCard = false }) {
                     Text(stringResource(R.string.cancel))
                 }
             }
@@ -249,14 +304,15 @@ fun ContactsScreen(
             text = {
                 Column(horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val bmp = remember(ownNodeIdHex) { BarcodeUtils.generateQrCodeBitmap(ownNodeIdHex) }
+                    val bmp = remember(ownQr) { ownQr?.let { BarcodeUtils.generateQrCodeBitmap(it) } }
+                    if (ownQr == null) Text("Signed contact card unavailable. Check secure identity storage.")
                     bmp?.let {
                         androidx.compose.foundation.Image(bitmap = it.asImageBitmap(),
                             contentDescription = stringResource(R.string.my_mesh_id), modifier = Modifier.size(200.dp))
                     }
                     Text(ownNodeIdHex, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(stringResource(R.string.share_contact_qr),
+                    Text("Share this signed contact card through a trusted channel.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

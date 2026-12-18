@@ -53,6 +53,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             powerOverride = prefs.getString("power_override", null)?.let {
                 runCatching { PowerState.valueOf(it) }.getOrNull()
             },
+            autoExpireIncompleteMedia = prefs.getBoolean("auto_expire_incomplete_media", false),
             versionName = BuildConfig.VERSION_NAME,
             versionCode = BuildConfig.VERSION_CODE,
             buildVariant = BuildConfig.BUILD_VARIANT
@@ -112,7 +113,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 dbBytes + cacheBytes
             }
             val receipts = withContext(Dispatchers.IO) { runCatching { messageRepo.receiptLedgerUsage() }.getOrNull() }
-            _uiState.value = _uiState.value.copy(storageUsed = formatBytes(bytes), receiptUsage = receipts)
+            val media = withContext(Dispatchers.IO) { runCatching { messageRepo.mediaUsage() }.getOrNull() }
+            _uiState.value = _uiState.value.copy(storageUsed = formatBytes(bytes), receiptUsage = receipts, mediaUsage = media)
         }
     }
 
@@ -230,14 +232,25 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         PowerProfileManager.openBatterySaverSettings(context)
     }
 
+    fun setAutoExpireIncompleteMedia(enabled: Boolean) {
+        context.getSharedPreferences("rezvan_settings", Context.MODE_PRIVATE)
+            .edit().putBoolean("auto_expire_incomplete_media", enabled).apply()
+        _uiState.value = _uiState.value.copy(autoExpireIncompleteMedia = enabled)
+    }
+
     /** Deletes messages older than 30 days, then refreshes the storage figure. */
     fun clearOldMessages() {
         viewModelScope.launch {
             val cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(30)
-            withContext(Dispatchers.IO) {
-                messageRepo.cleanupOldMessages(cutoff)
+            try {
+                val count = withContext(Dispatchers.IO) { messageRepo.cleanupOldMessages(cutoff) }
+                _uiState.value = _uiState.value.copy(archiveStatus = "$count old rows removed; receipt history retained. Database space is reusable.")
+                refreshStorageUsed()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.value = _uiState.value.copy(archiveStatus = "Retention failed; no partial group was removed.")
             }
-            refreshStorageUsed()
         }
     }
 }
@@ -250,6 +263,8 @@ data class SettingsUiState(
     val autoPowerState: PowerState = PowerState.BALANCED,
     val storageUsed: String = "Calculating...",
     val receiptUsage: Int? = null,
+    val mediaUsage: Int? = null,
+    val autoExpireIncompleteMedia: Boolean = false,
     val archiveBusy: Boolean = false,
     val archiveStatus: String? = null,
     val versionName: String = "",

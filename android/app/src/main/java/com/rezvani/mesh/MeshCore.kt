@@ -77,6 +77,10 @@ object MeshCore {
     @JvmStatic external fun nativeVerifyWifiLink(corePtr: Long, transcript: ByteArray, proof: ByteArray): ByteArray?
     @JvmStatic external fun nativeGetNodeId(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeIdentityNodeId(seed: ByteArray): ByteArray?
+    @JvmStatic external fun nativeIdentityContactCard(seed: ByteArray): ByteArray?
+    @JvmStatic external fun nativeVerifyContactCard(card: ByteArray): Boolean
+    @JvmStatic external fun nativePinContactCard(corePtr: Long, card: ByteArray): Boolean
+    @JvmStatic external fun nativeContactPin(corePtr: Long, peer: ByteArray): ByteArray?
     @JvmStatic external fun nativeGetRoutingSnapshot(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeRegisterPeerKeys(corePtr: Long, peerId: ByteArray, bundle: ByteArray): Boolean
     @JvmStatic external fun nativeManagedChannelControl(corePtr: Long, op: Int, data: ByteArray): ByteArray?
