@@ -4,6 +4,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.core.content.ContextCompat
+import android.Manifest
+import android.content.pm.PackageManager
 import com.rezvani.mesh.data.repositories.DirectMedia
 import com.rezvani.mesh.data.repositories.MultipartTransfer
 import androidx.compose.foundation.layout.*
@@ -48,6 +56,28 @@ fun ChatDetailScreen(
     val messages = remember(allRows) { allRows.filter { it.type != MultipartTransfer.CHUNK } }
     val chunkGroups = remember(allRows) { allRows.filter { it.type == MultipartTransfer.CHUNK }.groupBy { it.senderId to it.content.take(32) } }
     val isSending by viewModel.isSending.collectAsState()
+    val voiceState by viewModel.voiceState.collectAsState()
+    val playing by viewModel.playing.collectAsState()
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) viewModel.startVoice()
+        else if (!granted) viewModel.microphoneDenied()
+    }
+    DisposableEffect(lifecycle, conversationId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.discardVoice()
+                viewModel.stopPlayback()
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            viewModel.discardVoice()
+            viewModel.stopPlayback()
+        }
+    }
     val sendError by viewModel.sendError.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
@@ -146,6 +176,39 @@ fun ChatDetailScreen(
         },
         bottomBar = {
             Surface(modifier = Modifier.fillMaxWidth(), tonalElevation = 3.dp) {
+                Column {
+                    if (voiceState != ChatDetailViewModel.VoiceState.IDLE) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(when (voiceState) {
+                                ChatDetailViewModel.VoiceState.RECORDING -> "Recording · up to 30 seconds"
+                                ChatDetailViewModel.VoiceState.READY -> "Voice clip ready"
+                                else -> "Queuing voice clip"
+                            }, modifier = Modifier.weight(1f))
+                            if (voiceState == ChatDetailViewModel.VoiceState.RECORDING) {
+                                TextButton(onClick = viewModel::finishVoice) { Text("Stop") }
+                            }
+                            if (voiceState == ChatDetailViewModel.VoiceState.READY) {
+                                TextButton(onClick = { viewModel.sendVoice(conversationId) }) { Text("Send") }
+                            }
+                            if (voiceState != ChatDetailViewModel.VoiceState.QUEUING) {
+                                TextButton(onClick = viewModel::discardVoice) { Text("Discard") }
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    IconButton(enabled = !isSending, onClick = { attachmentPicker.launch(arrayOf("*/*")) }) {
+                        Icon(Icons.Default.AttachFile, contentDescription = "Attach file (up to 512 KiB)")
+                    }
+                    IconButton(enabled = !isSending, onClick = { imagePicker.launch(arrayOf("image/*")) }) {
+                        Icon(Icons.Default.Image, contentDescription = "Compress and attach image")
+                    }
+                    IconButton(enabled = !isSending && voiceState == ChatDetailViewModel.VoiceState.IDLE, onClick = {
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) viewModel.startVoice()
+                        else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                    }) {
+                        Icon(Icons.Default.Mic, contentDescription = "Record voice clip")
+                    }
+                    }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -155,12 +218,6 @@ fun ChatDetailScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    IconButton(enabled = !isSending, onClick = { attachmentPicker.launch(arrayOf("*/*")) }) {
-                        Icon(Icons.Default.AttachFile, contentDescription = "Attach file (up to 512 KiB)")
-                    }
-                    IconButton(enabled = !isSending, onClick = { imagePicker.launch(arrayOf("image/*")) }) {
-                        Icon(Icons.Default.Image, contentDescription = "Compress and attach image")
-                    }
                     OutlinedTextField(
                         value = messageText,
                         onValueChange = { messageText = it },
@@ -186,6 +243,7 @@ fun ChatDetailScreen(
                     ) {
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = stringResource(R.string.send))
                     }
+                }
                 }
             }
         }
@@ -233,6 +291,13 @@ fun ChatDetailScreen(
                             },
                             onCancel = { viewModel.cancelMessage(message) },
                             transfer = transfer,
+                            voicePlaying = playing == message.id,
+                            onPlayVoice = if (message.type == DirectMedia.VOICE ||
+                                (message.type == MultipartTransfer.MANIFEST &&
+                                    MultipartTransfer.manifestFromStored(message.content)?.mediaKind == MultipartTransfer.VOICE &&
+                                    (message.isOutgoing || transfer?.complete == true))) {
+                                { viewModel.playVoice(message) }
+                            } else null,
                             onSaveMedia = if (DirectMedia.isMedia(message.type) &&
                                 (message.type != MultipartTransfer.MANIFEST || message.isOutgoing || transfer?.complete == true)) {
                                 {
@@ -263,7 +328,9 @@ fun MessageBubble(
     onRetry: (() -> Unit)? = null,
     onCancel: (() -> Unit)? = null,
     onSaveMedia: (() -> Unit)? = null,
-    transfer: TransferProgress? = null
+    transfer: TransferProgress? = null,
+    voicePlaying: Boolean = false,
+    onPlayVoice: (() -> Unit)? = null
 ) {
     val isOutgoing = message.isOutgoing
     val dateFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -310,6 +377,7 @@ fun MessageBubble(
                         if (transfer.failed && !transfer.cancelled && onRetry != null) TextButton(onClick = onRetry) { Text("Retry") }
                     }
                 }
+                if (onPlayVoice != null) TextButton(onClick = onPlayVoice) { Text(if (voicePlaying) "Stop voice" else "Play voice") }
                 if (onSaveMedia != null) {
                     TextButton(onClick = onSaveMedia) { Text("Save file") }
                 }

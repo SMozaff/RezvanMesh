@@ -23,6 +23,13 @@
 - Direct chat aggregates chunk delivery status and provides transfer-wide retry/cancel and explicit export. Cancellation stops local pending retries, not already queued radio packets or remote deletion. Multipart automatic time-based cleanup is deliberately deferred to keep group integrity; deleting a conversation releases storage.
 - Image picker accepts compressed sources up to 8 MiB and creates bounded, downsampled JPEG up to 512 KiB with source metadata removed. Original orientation/alpha/animation are not preserved. Media remains encrypted in Room; only explicit export writes outside it.
 
+## Increment 4: direct voice capture and playback
+
+- Runtime microphone permission, foreground chat-only AAC/MP4 recording capped at 30 seconds and 512 KiB. Stop produces a private draft; send is explicit and commits the voice object via multipart delivery. No automatic recording or broadcast.
+- Recording is cancelled on screen/foreground exit; committed transfers resume through Room. Uncommitted draft audio uses app-private cache, is deleted on discard/send/close, and stale cache files are removed by the next voice capture initialization.
+- Explicit playback uses reassembled, hash-verified bytes via Android MediaDataSource, without a plaintext playback file. Android decoder failure is reported; playback stops on screen exit. No PTT/emergency broadcast semantics.
+- Recording and playback require physical Android qualification; format and device interoperability not yet established.
+
 ## Not complete
 
-Voice capture/playback and format validation, larger-than-512-KiB transfer support, contact QR and history retention integration remain open. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.
+Physical voice capture/playback qualification and format validation, larger-than-512-KiB transfer support, contact QR and history retention integration remain open. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.

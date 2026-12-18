@@ -4,6 +4,10 @@ package com.rezvani.mesh.ui.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import android.media.AudioAttributes
+import android.media.MediaDataSource
+import android.media.MediaPlayer
+import com.rezvani.mesh.audio.DirectVoiceCapture
 import com.rezvani.mesh.data.repositories.DirectMedia
 import com.rezvani.mesh.data.repositories.MultipartTransfer
 import com.rezvani.mesh.data.repositories.ImagePreparation
@@ -167,6 +171,146 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
                 _sendError.value = "Could not save media. Discard any partial export."
             }
         }
+    }
+
+    enum class VoiceState { IDLE, RECORDING, READY, QUEUING }
+
+    private val _voiceState = MutableStateFlow(VoiceState.IDLE)
+    val voiceState = _voiceState.asStateFlow()
+    private val capture = DirectVoiceCapture(application) { finishVoice() }
+    private var player: MediaPlayer? = null
+    private var playGeneration = 0L
+    private val _playing = MutableStateFlow<String?>(null)
+    val playing = _playing.asStateFlow()
+
+    fun startVoice() {
+        if (_isSending.value || _voiceState.value != VoiceState.IDLE) return
+        stopPlayback()
+        try {
+            capture.start()
+            _voiceState.value = VoiceState.RECORDING
+        } catch (_: Exception) {
+            _sendError.value = "Could not start microphone recording."
+        }
+    }
+
+    fun finishVoice() {
+        if (_voiceState.value != VoiceState.RECORDING) return
+        _voiceState.value = if (capture.finish()) VoiceState.READY else {
+            _sendError.value = "Recording was too short, interrupted, or exceeded the limit."
+            VoiceState.IDLE
+        }
+    }
+
+    fun discardVoice() {
+        if (_voiceState.value == VoiceState.QUEUING) return
+        capture.discard()
+        _voiceState.value = VoiceState.IDLE
+    }
+
+    fun microphoneDenied() { _sendError.value = "Microphone permission is required for voice recording." }
+
+    fun sendVoice(conversationId: String) {
+        viewModelScope.launch {
+            if (_isSending.value || _voiceState.value != VoiceState.READY) return@launch
+            _isSending.value = true
+            _voiceState.value = VoiceState.QUEUING
+            try {
+                val owner = MeshServiceConnection.ownNodeId.value?.joinToString("") { "%02x".format(it) }
+                    ?: error("Start the mesh service to establish your local identity.")
+                val file = capture.draft() ?: error("Recording unavailable")
+                val bytes = withContext(Dispatchers.IO) {
+                    file.inputStream().use { DirectMedia.readBounded(it, MultipartTransfer.MAX_BYTES) }
+                }
+                messageRepo.insertMultipart(conversationId.lowercase(), owner, MultipartTransfer.VOICE, bytes)
+                capture.discard()
+                _voiceState.value = VoiceState.IDLE
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _sendError.value = e.message ?: "Voice clip could not be queued."
+                _voiceState.value = VoiceState.READY
+            } finally {
+                _isSending.value = false
+            }
+        }
+    }
+
+    /** Explicit foreground playback from verified bytes, with no plaintext playback file. */
+    fun playVoice(message: MessageEntity) {
+        if (_playing.value == message.id) {
+            stopPlayback()
+            return
+        }
+        if (_voiceState.value != VoiceState.IDLE) return
+        stopPlayback()
+        val generation = playGeneration
+        _playing.value = message.id
+        viewModelScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    if (message.type == MultipartTransfer.MANIFEST) {
+                        require(MultipartTransfer.manifestFromStored(message.content)?.mediaKind == MultipartTransfer.VOICE)
+                        messageRepo.completedMultipart(message)
+                    } else {
+                        require(message.type == DirectMedia.VOICE)
+                        val wire = DirectMedia.toWire(message.type, message.content) ?: error("Invalid voice clip")
+                        DirectMedia.payload(message.type, wire) ?: error("Invalid voice clip")
+                    }
+                }
+                if (generation != playGeneration) return@launch
+                val playback = MediaPlayer()
+                player = playback
+                playback.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                playback.setDataSource(object : MediaDataSource() {
+                    override fun getSize(): Long = bytes.size.toLong()
+                    override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                        if (position < 0 || position >= bytes.size) return -1
+                        val count = minOf(size, bytes.size - position.toInt())
+                        bytes.copyInto(buffer, offset, position.toInt(), position.toInt() + count)
+                        return count
+                    }
+                    override fun close() {}
+                })
+                playback.setOnPreparedListener { source ->
+                    if (player === source) runCatching { source.start() }.onFailure {
+                        stopPlayback()
+                        _sendError.value = "Voice playback failed."
+                    }
+                }
+                playback.setOnCompletionListener { if (player === it) stopPlayback() }
+                playback.setOnErrorListener { source, _, _ ->
+                    if (player === source) {
+                        stopPlayback()
+                        _sendError.value = "Voice format could not be played."
+                    }
+                    true
+                }
+                playback.prepareAsync()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (generation == playGeneration) {
+                    stopPlayback()
+                    _sendError.value = "Voice clip could not be played."
+                }
+            }
+        }
+    }
+
+    fun stopPlayback() {
+        playGeneration++
+        val current = player
+        player = null
+        _playing.value = null
+        if (current != null) runCatching { current.release() }
+    }
+
+    override fun onCleared() {
+        stopPlayback()
+        capture.discard()
+        super.onCleared()
     }
 
     fun cancelMessage(message: MessageEntity) {
