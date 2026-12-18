@@ -74,12 +74,29 @@ impl Line {
         }
     }
 
+    // Mirror Android's separate durable relay worker. Each pass drains a
+    // bounded batch; a multi-hop route can require multiple worker passes.
+    fn drain_relays(&mut self, timestamp: u64) {
+        for _ in 0..self.engines.len() {
+            let mut progressed = false;
+            for source in 0..self.engines.len() {
+                let actions = self.engines[source].drain_relay_queue();
+                progressed |= !actions.is_empty();
+                self.deliver(source, actions, timestamp);
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
     fn advance(&mut self, start: u64, ticks: u64) {
         for tick in start..start + ticks {
             for source in 0..self.engines.len() {
                 let actions = self.engines[source].tick();
                 self.deliver(source, actions, tick * 1_000_000);
             }
+            self.drain_relays(tick * 1_000_000);
         }
     }
 
@@ -134,6 +151,7 @@ fn phase00_line_discovery_characterization() {
     let remote = line.engines[0].send_message_v1(&c, remote_id, 60_003, 0, BODY);
     assert!(!remote.is_empty());
     line.deliver(0, remote, 60_003_000);
+    line.drain_relays(60_003_000);
     assert_eq!(line.messages.len(), 2);
     let (receiver, message) = &line.messages[1];
     assert_eq!(*receiver, 2);
@@ -144,6 +162,7 @@ fn phase00_line_discovery_characterization() {
     let ack = line.engines[2].build_received_ack(&a, remote_id, 60_004);
     assert!(!ack.is_empty());
     line.deliver(2, ack, 60_004_000);
+    line.drain_relays(60_004_000);
     assert_eq!(line.receipts, vec![(0, MESSAGE_ID, b), (0, remote_id, c)]);
 }
 
@@ -198,11 +217,13 @@ fn phase02_ring_routes_and_acknowledges_across_multiple_hops() {
     let id = [0xD1; 16];
     let actions = ring.engines[0].send_message_v1(&d, id, 61_000, 0, BODY);
     ring.deliver(0, actions, 61_000_000);
+    ring.drain_relays(61_000_000);
     assert_eq!(ring.messages.len(), 1);
     assert_eq!(ring.messages[0].0, 3);
     assert_eq!(ring.messages[0].1.sender_id, a);
     let ack = ring.engines[3].build_received_ack(&a, id, 61_001);
     ring.deliver(3, ack, 61_001_000);
+    ring.drain_relays(61_001_000);
     assert_eq!(ring.receipts, vec![(0, id, d)]);
 
     // Remove the selected first hop and allow stale routes to expire.
@@ -219,6 +240,7 @@ fn phase02_ring_routes_and_acknowledges_across_multiple_hops() {
     assert_ne!(alternate, first);
     let actions = ring.engines[0].send_message_v1(&d, [0xD2; 16], 241_000, 0, BODY);
     ring.deliver(0, actions, 241_000_000);
+    ring.drain_relays(241_000_000);
     assert_eq!(ring.messages.len(), 2);
     assert_eq!(ring.messages[1].0, 3);
 }
@@ -246,6 +268,7 @@ fn phase02_star_partition_ages_and_reconverges() {
     );
     let actions = star.engines[1].send_message_v1(&leaf, [0xE2; 16], 331_000, 0, BODY);
     star.deliver(1, actions, 331_000_000);
+    star.drain_relays(331_000_000);
     assert_eq!(star.messages.len(), 1);
     assert_eq!(star.messages[0].0, 4);
 }
