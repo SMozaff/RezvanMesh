@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 mod action;
-mod engine;
 mod emergency;
+mod engine;
 mod managed_channel;
 mod persistence;
 mod power;
@@ -897,7 +897,9 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeManagedChannelControl(
     let Ok(data) = jbytearray_to_vec(&mut env, &data) else {
         return std::ptr::null_mut();
     };
-    let Some(Some(result)) = with_engine(core_ptr, |engine| engine.managed_channel_control(op, &data)) else {
+    let Some(Some(result)) =
+        with_engine(core_ptr, |engine| engine.managed_channel_control(op, &data))
+    else {
         return std::ptr::null_mut();
     };
     vec_to_jbytearray(&mut env, &result).unwrap_or(std::ptr::null_mut())
