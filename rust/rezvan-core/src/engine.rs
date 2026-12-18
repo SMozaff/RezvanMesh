@@ -2,7 +2,7 @@
 
 use crate::action::Action;
 use crate::power::{compute_state, PowerState};
-use crate::relay_queue::{self, CustodyAttempt, RelayEntry};
+use crate::relay_queue::{self, CustodyAttempt, CustodyReceipt, RelayEntry};
 use crate::room_journal::{self, RoomEvent};
 use crate::routing::RoutingTable;
 use crate::session::SessionManager;
@@ -32,6 +32,7 @@ pub struct MeshEngine {
     ingress_packets: u16,
     relay_queue: Vec<RelayEntry>,
     room_events: Vec<RoomEvent>,
+    custody_receipts: Vec<CustodyReceipt>,
 }
 
 impl MeshEngine {
@@ -60,6 +61,7 @@ impl MeshEngine {
             ingress_packets: 0,
             relay_queue: Vec::new(),
             room_events: Vec::new(),
+            custody_receipts: Vec::new(),
         }
     }
 
@@ -221,6 +223,12 @@ impl MeshEngine {
         // Only a successfully decrypted/bound endpoint event below can
         // carry a terminal custody proof. The receive path already verified
         // both signatures and the wrapper's next-hop binding.
+        let custody_receipt = header.as_ref().filter(|h| h.packet_type == 0x09).and_then(|h| {
+            let end = MeshPacketHeader::SIZE + h.payload_len as usize;
+            raw_packet.get(MeshPacketHeader::SIZE..end).map(|original| {
+                CustodyReceipt::new(original, h.originator, h.ttl, relay_queue::now_secs())
+            })
+        });
         let custody = header
             .filter(|h| h.packet_type == 0x09)
             .map(|h| CustodyAttempt {
@@ -239,6 +247,7 @@ impl MeshEngine {
                         id,
                         message: msg.serialize(),
                         custody: custody.clone(),
+                        custody_receipt: custody_receipt.clone(),
                     },
                 );
             } else {
@@ -261,6 +270,7 @@ impl MeshEngine {
                         id: message_id,
                         message: Vec::new(),
                         custody: custody.clone(),
+                        custody_receipt: custody_receipt.clone(),
                     },
                 );
             } else {
@@ -307,6 +317,9 @@ impl MeshEngine {
         };
         let event = self.room_events.remove(index);
         if accepted {
+            if let Some(receipt) = event.custody_receipt {
+                relay_queue::remember_receipt(&mut self.custody_receipts, receipt, relay_queue::now_secs());
+            }
             if let Some(proof) = event.custody {
                 return vec![self.build_custody_ack(proof.next_hop, &proof.wrapper_hash)];
             }
@@ -609,14 +622,17 @@ impl MeshEngine {
                 return (None, Vec::new());
             }
             let digest = &raw_packet[MeshPacketHeader::SIZE..payload_end];
-            let before = self.relay_queue.len();
-            self.relay_queue.retain(|entry| {
-                !entry.expected_custody.as_ref().is_some_and(|attempt| {
+            let matched = self.relay_queue.iter().position(|entry| {
+                entry.expected_custody.as_ref().is_some_and(|attempt| {
                     attempt.next_hop == header.originator
                         && attempt.wrapper_hash.as_slice() == digest
                 })
             });
-            if self.relay_queue.len() != before {
+            if let Some(index) = matched {
+                let entry = self.relay_queue.remove(index);
+                let now = relay_queue::now_secs();
+                let receipt = CustodyReceipt::new(&entry.packet, entry.previous_hop, entry.budget, now);
+                relay_queue::remember_receipt(&mut self.custody_receipts, receipt, now);
                 return (
                     None,
                     vec![Action::DiagLog {
@@ -683,6 +699,12 @@ impl MeshEngine {
             // This check follows both signature checks, and never resets age.
             if let Some((remaining, previous, digest)) = budget {
                 let now = relay_queue::now_secs();
+                let receipt = CustodyReceipt::new(raw_packet, previous, remaining, now);
+                if relay_queue::is_durable_type(header.packet_type)
+                    && self.custody_receipts.iter().any(|old| old.valid(now) && old.matches(&receipt))
+                {
+                    return (None, vec![self.build_custody_ack(previous, &digest)]);
+                }
                 if relay_queue::is_durable_type(header.packet_type)
                     && self.relay_queue.iter().any(|entry| {
                         entry.eligible(now)
@@ -1606,6 +1628,7 @@ impl MeshEngine {
             adv_sequence: self.adv_sequence,
             relay_queue: self.relay_queue.clone(),
             room_events: self.room_events.clone(),
+            custody_receipts: self.custody_receipts.clone(),
         })
     }
 
@@ -1628,6 +1651,10 @@ impl MeshEngine {
         }
         self.relay_queue.clear();
         let now = relay_queue::now_secs();
+        self.custody_receipts.clear();
+        for receipt in state.custody_receipts {
+            relay_queue::remember_receipt(&mut self.custody_receipts, receipt, now);
+        }
         for entry in state.relay_queue {
             if self.verify_restored_relay(&entry) {
                 relay_queue::admit(&mut self.relay_queue, entry, now);
@@ -2529,7 +2556,22 @@ mod tests {
         };
         bob.process_incoming(&wrong_proof, -60, 0);
         assert_eq!(bob.relay_queue.len(), 1);
+        // Drop the genuine proof, restart the terminal node, and retry with
+        // a new signed wrapper. It must re-ACK the exact accepted original.
+        let mut restarted = make_engine(3);
+        restarted.import_state(restored.export_state().unwrap()).unwrap();
+        bob.relay_queue[0].due_at = 0;
+        let retry = bob.drain_relay_queue();
+        let Action::SendBlePacket { data: retry_wire, .. } = &retry[0] else {
+            panic!("expected retry");
+        };
         bob.process_incoming(proof, -60, 0);
+        assert_eq!(bob.relay_queue.len(), 1);
+        let response = restarted.process_incoming_durable(retry_wire, -60, 0);
+        let Action::SendBlePacket { data: retry_proof, .. } = &response[0] else {
+            panic!("expected regenerated custody proof");
+        };
+        bob.process_incoming(retry_proof, -60, 0);
         assert!(bob.relay_queue.is_empty());
         assert!(restored.peek_room_event().is_empty());
     }

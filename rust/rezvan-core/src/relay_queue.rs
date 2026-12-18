@@ -117,3 +117,50 @@ pub fn admit(queue: &mut Vec<RelayEntry>, entry: RelayEntry, now: u64) -> bool {
     queue.push(entry);
     true
 }
+
+// Retain only compact, already-resolved custody evidence. The cache is not
+// a receipt ledger and can safely forget evidence (causing a retry, not ACK).
+const MAX_CUSTODY_RECEIPTS: usize = 2048;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CustodyReceipt {
+    pub original_hash: [u8; 32],
+    pub previous_hop: NodeId,
+    pub budget: u8,
+    pub recorded_at: u64,
+}
+
+impl CustodyReceipt {
+    pub fn new(packet: &[u8], previous_hop: NodeId, budget: u8, now: u64) -> Self {
+        Self {
+            original_hash: rezvan_crypto::sha256_parts(&[b"rezvanmesh/custody-original/v1", packet]),
+            previous_hop,
+            budget,
+            recorded_at: now,
+        }
+    }
+
+    pub fn valid(&self, now: u64) -> bool {
+        self.previous_hop != [0; 8]
+            && self.budget > 0
+            && self.recorded_at <= now
+            && now - self.recorded_at < MAX_AGE_SECS
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.original_hash == other.original_hash
+            && self.previous_hop == other.previous_hop
+            && self.budget == other.budget
+    }
+}
+
+pub fn remember_receipt(cache: &mut Vec<CustodyReceipt>, receipt: CustodyReceipt, now: u64) {
+    cache.retain(|entry| entry.valid(now));
+    if !receipt.valid(now) || cache.iter().any(|entry| entry.matches(&receipt)) {
+        return;
+    }
+    if cache.len() >= MAX_CUSTODY_RECEIPTS {
+        cache.remove(0);
+    }
+    cache.push(receipt);
+}

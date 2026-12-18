@@ -2,6 +2,10 @@ package com.rezvani.mesh.ui.screens
 
 import android.app.Activity
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.rezvani.mesh.data.repositories.MessageRepository
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -46,6 +50,78 @@ fun SettingsScreen(
     var showClearDataDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showCrashInfoDialog by remember { mutableStateOf(false) }
+    var archiveMode by remember { mutableStateOf(0) }
+    var archivePassword by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var pendingPassword by remember { mutableStateOf<CharArray?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val password = pendingPassword
+        pendingPassword = null
+        if (uri != null && password != null) viewModel.historyArchive(uri, password, false)
+        else password?.fill('\u0000')
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val password = pendingPassword
+        pendingPassword = null
+        if (uri != null && password != null) viewModel.historyArchive(uri, password, true)
+        else password?.fill('\u0000')
+    }
+    DisposableEffect(Unit) {
+        onDispose { pendingPassword?.fill('\u0000') }
+    }
+    if (archiveMode != 0) {
+        AlertDialog(
+            onDismissRequest = {
+                archiveMode = 0
+                archivePassword = ""
+                confirmPassword = ""
+            },
+            title = { Text(if (archiveMode == 1) "Export encrypted history" else "Restore encrypted history") },
+            text = {
+                Column {
+                    Text("Direct text history and receipt records only. Restore requires the same mesh identity. Keys, live sessions and automatic retransmission are excluded.")
+                    OutlinedTextField(
+                        value = archivePassword,
+                        onValueChange = { archivePassword = it.take(256) },
+                        label = { Text("Recovery password") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                    if (archiveMode == 1) {
+                        OutlinedTextField(
+                            value = confirmPassword,
+                            onValueChange = { confirmPassword = it.take(256) },
+                            label = { Text("Confirm password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = archivePassword.length >= 12 && (archiveMode == 2 || archivePassword == confirmPassword),
+                    onClick = {
+                        val mode = archiveMode
+                        pendingPassword?.fill('\u0000')
+                        pendingPassword = archivePassword.toCharArray()
+                        archivePassword = ""
+                        confirmPassword = ""
+                        archiveMode = 0
+                        if (mode == 1) exportLauncher.launch("rezvan-history.rzh")
+                        else importLauncher.launch(arrayOf("*/*"))
+                    }
+                ) { Text("Continue") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    archiveMode = 0
+                    archivePassword = ""
+                    confirmPassword = ""
+                }) { Text("Cancel") }
+            }
+        )
+    }
 
     // Hidden developer section: tap version 5x to reveal
     var versionTapCount by remember { mutableStateOf(0) }
@@ -162,6 +238,27 @@ fun SettingsScreen(
                     title = stringResource(R.string.storage_used),
                     subtitle = uiState.storageUsed
                 )
+                SettingsItem(
+                    icon = Icons.Default.Storage,
+                    title = "Receipt ledger",
+                    subtitle = uiState.receiptUsage?.let { "$it / ${MessageRepository.MAX_RECEIPTS} receipts; retained to prevent replay" }
+                        ?: "Unavailable",
+                    tint = if ((uiState.receiptUsage ?: 0) >= MessageRepository.MAX_RECEIPTS) SemCritical else MeshGreen
+                )
+                SettingsItem(
+                    icon = Icons.Default.Storage,
+                    title = "Export encrypted history",
+                    subtitle = "Password-protected direct messages and receipt history",
+                    onClick = { if (!uiState.archiveBusy) archiveMode = 1 }
+                )
+                SettingsItem(
+                    icon = Icons.Default.Storage,
+                    title = "Restore encrypted history",
+                    subtitle = "Add missing history without replacing existing records",
+                    onClick = { if (!uiState.archiveBusy) archiveMode = 2 }
+                )
+                uiState.archiveStatus?.let { Text(it, modifier = Modifier.padding(16.dp)) }
+                if (uiState.archiveBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 SettingsItem(
                     icon = Icons.Default.Delete,
                     title = stringResource(R.string.clear_old_messages),

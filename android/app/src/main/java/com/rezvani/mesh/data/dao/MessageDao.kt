@@ -52,6 +52,15 @@ interface MessageDao {
     @Query("SELECT * FROM direct_receipts WHERE senderId = :senderId AND protocolMessageId = :protocolId LIMIT 1")
     suspend fun findReceipt(senderId: String, protocolId: String): DirectReceiptEntity?
 
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE protocolMessageId IS NOT NULL) OR EXISTS(SELECT 1 FROM direct_receipts)")
+    suspend fun hasReliableHistory(): Boolean
+
+    @Query("SELECT * FROM direct_receipts ORDER BY senderId, protocolMessageId LIMIT :limit")
+    suspend fun backupReceipts(limit: Int): List<DirectReceiptEntity>
+
+    @Query("SELECT * FROM messages WHERE type = 0 AND protocolMessageId IS NOT NULL AND (isOutgoing = 0 OR senderId = :owner) ORDER BY timestamp, id LIMIT :limit")
+    suspend fun backupDirectHistory(owner: String, limit: Int): List<MessageEntity>
+
     @Query("SELECT COUNT(*) FROM direct_receipts")
     suspend fun receiptCount(): Int
 
