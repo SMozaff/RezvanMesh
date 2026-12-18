@@ -18,8 +18,8 @@ const MAX_PEER_KEYS: usize = 512;
 const MAX_KEY_BUNDLE_BYTES: usize = 256;
 
 use rezvan_common::{
-    NodeId, CAPABILITY_FORMAT_VERSION, CAP_DIRECT_MEDIA, CAP_MESSAGE_ID_AND_ACK, CAP_MULTIPART_MEDIA,
-    CAP_SIGNED_DIRECT,
+    NodeId, CAPABILITY_FORMAT_VERSION, CAP_DIRECT_MEDIA, CAP_MESSAGE_ID_AND_ACK,
+    CAP_MULTIPART_MEDIA, CAP_SIGNED_DIRECT,
 };
 use rezvan_crypto::{CryptoProvider, IdentityKeypair};
 use vodozemac::olm::{Account, OlmMessage, Session, SessionConfig};

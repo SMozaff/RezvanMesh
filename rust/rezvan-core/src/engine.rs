@@ -1350,7 +1350,9 @@ impl MeshEngine {
                                             envelope.message_kind,
                                             rezvan_common::DIRECT_KIND_MANIFEST
                                                 | rezvan_common::DIRECT_KIND_CHUNK
-                                        ) && !self.sessions.supports_multipart_media(&header.originator)
+                                        ) && !self
+                                            .sessions
+                                            .supports_multipart_media(&header.originator)
                                         {
                                             return (None, Vec::new());
                                         }
