@@ -37,6 +37,15 @@
 - Explicit 30-day cleanup removes whole inactive multipart groups, preserves active outbound transfers and retains receipts. Optional automatic cleanup (default off) runs hourly while the radio worker is active and only removes old incomplete/failed groups; restored and completed media are preserved. Freed Room capacity is reusable; physical DB file shrink is not guaranteed. Settings expose media row usage including reservations.
 - Fix unread flow to exclude hidden chunks. Independent protocol review and physical qualification remain mandatory.
 
+## Increment 6: bounded image previews
+
+- Direct chat opens an explicit in-memory thumbnail of a complete, digest-verified JPEG. Decode is off the UI thread, bounded by encoded size and image dimensions; no plaintext thumbnail file is written. Incomplete transfers cannot be previewed.
+
+## Gate review (2026-12-18)
+
+- Owner decision: narrow Phase 07-only deferral of physical-device failure and reliability qualification due to unavailable dedicated lab devices. No physical test is removed or deemed passed. Production release remains blocked on every mandatory physical qualification, reliability threshold, soak, latency/energy measurement and independent security review.
+- Software gate remains under review pending the final Android build and evidence. Phase 08 implementation is not authorized by this record alone.
+
 ## Not complete
 
 Physical voice capture/playback qualification and format validation, larger-than-512-KiB transfer support, independent verification and hardware qualification remain open. No hardware qualification or independent cryptographic review is claimed. Verify API 26+ devices and fresh-install restart/recovery behavior before release.

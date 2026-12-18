@@ -524,7 +524,7 @@ Use distinct states: `NOT_STARTED`, `IMPLEMENTING`, `TESTING`, `GATE_REVIEW`, `P
 | 04 | 10% | NOT_STARTED | — |
 | 05 | 10% | NOT_STARTED | — |
 | 06 | 8% | NOT_STARTED | — |
-| 07 | 7% | NOT_STARTED | — |
+| 07 | 7% | GATE_REVIEW | [Implementation and owner-authorized physical-test deferral](phases/PHASE_07_IMPLEMENTATION.md) |
 | 08 | 5% | NOT_STARTED | — |
 | 09 | 5% | NOT_STARTED | — |
 | 10 | 9% | NOT_STARTED | — |

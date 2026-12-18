@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -83,6 +84,36 @@ fun ChatDetailScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var messageText by remember { mutableStateOf("") }
+    var previewMessage by remember(conversationId) { mutableStateOf<MessageEntity?>(null) }
+    previewMessage?.let { message ->
+        val preview by produceState<Result<android.graphics.Bitmap>?>(null, message.id) {
+            value = try {
+                Result.success(viewModel.imageThumbnail(message))
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Result.failure(failure)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { previewMessage = null },
+            title = { Text("Image preview") },
+            text = {
+                val result = preview
+                val bitmap = result?.getOrNull()
+                when {
+                    bitmap != null -> androidx.compose.foundation.Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "Received image thumbnail",
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)
+                    )
+                    result == null -> CircularProgressIndicator()
+                    else -> Text("Image preview is unavailable.")
+                }
+            },
+            confirmButton = { TextButton(onClick = { previewMessage = null }) { Text("Close") } }
+        )
+    }
     var pendingSave by remember { mutableStateOf<MessageEntity?>(null) }
     val attachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.sendAttachment(conversationId, uri)
@@ -292,6 +323,11 @@ fun ChatDetailScreen(
                             onCancel = { viewModel.cancelMessage(message) },
                             transfer = transfer,
                             voicePlaying = playing == message.id,
+                            onPreviewImage = if (message.type == MultipartTransfer.MANIFEST &&
+                                MultipartTransfer.manifestFromStored(message.content)?.mediaKind == MultipartTransfer.IMAGE &&
+                                (message.isOutgoing || transfer?.complete == true)) {
+                                { previewMessage = message }
+                            } else null,
                             onPlayVoice = if (message.type == DirectMedia.VOICE ||
                                 (message.type == MultipartTransfer.MANIFEST &&
                                     MultipartTransfer.manifestFromStored(message.content)?.mediaKind == MultipartTransfer.VOICE &&
@@ -330,7 +366,8 @@ fun MessageBubble(
     onSaveMedia: (() -> Unit)? = null,
     transfer: TransferProgress? = null,
     voicePlaying: Boolean = false,
-    onPlayVoice: (() -> Unit)? = null
+    onPlayVoice: (() -> Unit)? = null,
+    onPreviewImage: (() -> Unit)? = null
 ) {
     val isOutgoing = message.isOutgoing
     val dateFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -378,6 +415,7 @@ fun MessageBubble(
                     }
                 }
                 if (onPlayVoice != null) TextButton(onClick = onPlayVoice) { Text(if (voicePlaying) "Stop voice" else "Play voice") }
+                if (onPreviewImage != null) TextButton(onClick = onPreviewImage) { Text("Preview image") }
                 if (onSaveMedia != null) {
                     TextButton(onClick = onSaveMedia) { Text("Save file") }
                 }
