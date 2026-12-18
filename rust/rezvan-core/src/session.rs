@@ -527,6 +527,16 @@ impl SessionManager {
     /// its contents for routing.
     /// The peer's mesh Ed25519 identity key, for verifying MeshPacketHeader
     /// signatures. `None` if no KeyAnnouncement has been received yet.
+    /// A link proof authenticates key ownership, not contact trust or an Olm session.
+    pub fn link_peer_allowed(&self, peer: &NodeId, public: &[u8; 32]) -> bool {
+        !self.revoked_peers.contains(peer)
+            && !self.changed_peers.contains(peer)
+            && self
+                .peer_keys
+                .get(peer)
+                .is_none_or(|keys| &keys.ed25519_identity == public)
+    }
+
     pub fn peer_ed25519_identity(&self, peer: &NodeId) -> Option<[u8; 32]> {
         self.peer_keys.get(peer).map(|k| k.ed25519_identity)
     }

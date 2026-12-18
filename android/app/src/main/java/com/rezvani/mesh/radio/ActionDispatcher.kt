@@ -29,7 +29,7 @@ object ActionDispatcher {
             when (actionType) {
                 0x01 -> radio.startBleAdvertising(payload, 1000)
                 0x02 -> transportResult = dispatchSendWifiPacket(payload, radio)
-                0x03 -> transportResult = dispatchSendBlePacket(payload, radio)
+                0x03 -> transportResult = dispatchMeshPacket(payload, radio)
                 0x04 -> {
                     if (payload.size >= 8) {
                         val intervalMs = ((payload[0].toInt() and 0xFF) shl 24) or
@@ -82,7 +82,7 @@ object ActionDispatcher {
      * `payload` = [target NodeId : 8 bytes][packet data]. `target` is a mesh
      * NodeId, NOT a BLE MAC. An all-zero target represents a broadcast.
      */
-    private fun dispatchSendBlePacket(payload: ByteArray, radio: RadioController): SendResult {
+    private fun dispatchMeshPacket(payload: ByteArray, radio: RadioController): SendResult {
         if (payload.size <= 8) {
             DiagLogger.ble("SendBlePacket payload too short (${payload.size} bytes), dropping")
             return SendResult.Failed("Mesh packet was empty")

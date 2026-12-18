@@ -104,7 +104,8 @@ class MainActivity : ComponentActivity() {
     // without leaving the app (onResume doesn't fire in that case).
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED &&
+                intent?.action != android.net.wifi.WifiManager.WIFI_STATE_CHANGED_ACTION) return
             recheckAndStart()
         }
     }
@@ -203,7 +204,9 @@ class MainActivity : ComponentActivity() {
 
         // Register BT state receiver so the gate reacts immediately to BT toggle.
         // API 33+ requires an explicit export flag or registration throws.
-        val btFilter = android.content.IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        val btFilter = android.content.IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply {
+            addAction(android.net.wifi.WifiManager.WIFI_STATE_CHANGED_ACTION)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(btStateReceiver, btFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
@@ -252,6 +255,7 @@ class MainActivity : ComponentActivity() {
                             result = perm,
                             onRequestPermissions = { requestMissingPermissions() },
                             onOpenBtSettings = { openBtSettings() },
+                            onOpenWifiSettings = { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) },
                             onOpenLocationSettings = { openLocationSettings() },
                             onOpenAppSettings = { openAppSettings() },
                             onOpenBattery = { openBatteryOptimization() }
@@ -314,7 +318,9 @@ class MainActivity : ComponentActivity() {
 
     private fun checkAll(): PermissionCheckResult {
         val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
-        val btEnabled = btManager?.adapter?.isEnabled == true
+        val btEnabled = runCatching { btManager?.adapter?.isEnabled == true }.getOrDefault(false)
+        val wifiEnabled = packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_DIRECT) &&
+            (applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager)?.isWifiEnabled == true
         val locEnabled = (getSystemService(Context.LOCATION_SERVICE) as? LocationManager)?.let {
             it.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
             it.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
@@ -330,6 +336,7 @@ class MainActivity : ComponentActivity() {
             "battery=$batteryOk")
         return PermissionCheckResult(
             btEnabled = btEnabled,
+            wifiEnabled = wifiEnabled,
             locationEnabled = locEnabled,
             locationPermission = locPerm,
             btScanPermission = scanPerm,
@@ -535,20 +542,18 @@ data class PermissionCheckResult(
     /**
      * NEARBY_WIFI_DEVICES, needed for Wi-Fi Direct on API 33+.
      *
-     * Reported but deliberately excluded from [allGranted]: Wi-Fi Direct is a
-     * secondary transport, and BLE carries the mesh on its own. Blocking the
-     * whole app on a permission the user may reasonably refuse would be worse
-     * than having one transport instead of two. Always `true` below API 33,
-     * where location covers it.
+     * Either transport may satisfy the entry gate. Always true below API 33,
+     * where the location permission covers Wi-Fi discovery.
      */
     val nearbyWifiPermission: Boolean = true,
-    val batteryUnrestricted: Boolean = false
+    val batteryUnrestricted: Boolean = false,
+    val wifiEnabled: Boolean = false
 ) {
     /** Essential prerequisites for mesh operation. Battery optimisation is a
      * reliability recommendation, not an app-entry or service-start gate. */
-    val allGranted get() = btEnabled && locationEnabled &&
-        locationPermission && btScanPermission && btAdvertisePermission &&
-        btConnectPermission
+    val allGranted get() = locationEnabled && ((btEnabled && locationPermission &&
+        btScanPermission && btAdvertisePermission && btConnectPermission) ||
+        (wifiEnabled && nearbyWifiPermission && (android.os.Build.VERSION.SDK_INT >= 33 || locationPermission)))
 }
 
 // ── Blocking permission gate UI ───────────────────────────────────────────────
@@ -559,7 +564,8 @@ fun PermissionGate(
     onOpenBtSettings: () -> Unit,
     onOpenLocationSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
-    onOpenBattery: () -> Unit
+    onOpenBattery: () -> Unit,
+    onOpenWifiSettings: () -> Unit = onOpenAppSettings
 ) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -575,7 +581,7 @@ fun PermissionGate(
         )
         Text("Rezvan Mesh", style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold)
-        Text("The following are required for the mesh to function.",
+        Text("Enable at least one supported mesh transport.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center)
@@ -586,24 +592,33 @@ fun PermissionGate(
         PermissionRow(
             icon = Icons.Default.Bluetooth,
             label = "Bluetooth",
-            description = "Required for device discovery and messaging",
+            description = "Bluetooth mesh transport (alternative to Wi-Fi Direct)",
             granted = result.btEnabled,
             actionLabel = "Turn On",
             onAction = onOpenBtSettings
+        )
+
+        PermissionRow(
+            icon = Icons.Default.Security,
+            label = "Wi-Fi Direct",
+            description = "Alternative transport when supported and Wi-Fi is enabled",
+            granted = result.wifiEnabled && result.nearbyWifiPermission,
+            actionLabel = if (result.wifiEnabled) "Grant" else "Turn On",
+            onAction = if (result.wifiEnabled) onRequestPermissions else onOpenWifiSettings
         )
 
         // Location toggle
         PermissionRow(
             icon = Icons.Default.LocationOn,
             label = "Location Services",
-            description = "Required for BLE scanning on Android",
+            description = "Required by Android peer discovery on supported devices",
             granted = result.locationEnabled,
             actionLabel = "Turn On",
             onAction = onOpenLocationSettings
         )
 
         // Permissions
-        if (!result.locationPermission || !result.btScanPermission ||
+        if (!result.nearbyWifiPermission || !result.locationPermission || !result.btScanPermission ||
             !result.btAdvertisePermission || !result.btConnectPermission) {
             PermissionRow(
                 icon = Icons.Default.Security,

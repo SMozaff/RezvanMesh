@@ -260,6 +260,7 @@ class RezvanRadioService : Service() {
             DiagLogger.ble("initializeMeshEngine called")
             DiagLogger.ble("MeshCore initialised, ptr=$enginePtr")
             MeshServiceConnection.meshCorePtr.value = enginePtr
+            radioController?.startWifiDirectDiscovery()
 
             // Power management: feed battery to the engine and apply any
             // Settings override, live.
@@ -374,6 +375,7 @@ class RezvanRadioService : Service() {
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
                 status == BatteryManager.BATTERY_STATUS_FULL
             com.rezvani.mesh.MeshCore.nativeUpdateBattery(enginePtr, pct, charging)
+            radioController?.updateTransportBattery(pct, charging)
             // Push to UI StateFlows so NetworkScreen + any other screen can read it
             com.rezvani.mesh.MeshServiceConnection.batteryLevel.value = pct
             com.rezvani.mesh.MeshServiceConnection.isCharging.value = charging
@@ -573,8 +575,16 @@ class RezvanRadioService : Service() {
         return ok
     }
 
+    private val ingressSlots = java.util.concurrent.Semaphore(128)
+
+    internal fun wifiLinkProof(transcript: ByteArray): ByteArray? =
+        com.rezvani.mesh.MeshCore.nativeWifiLinkProof(enginePtr, transcript)
+
+    internal fun verifyWifiLink(transcript: ByteArray, proof: ByteArray): ByteArray? =
+        com.rezvani.mesh.MeshCore.nativeVerifyWifiLink(enginePtr, transcript, proof)
+
     fun onPacketReceived(data: ByteArray, rssi: Int) {
-        if (enginePtr == 0L) return
+        if (enginePtr == 0L || isDestroyed.get() || !ingressSlots.tryAcquire()) return
         serviceScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -599,7 +609,7 @@ class RezvanRadioService : Service() {
             } catch (e: Exception) {
                 DiagLogger.err("SERVICE", "Packet error: ${e.message}", e)
             }
-        }
+        }.invokeOnCompletion { ingressSlots.release() }
     }
 
     /** Read the pinned signing key and any blocked key-change indication. */
@@ -616,6 +626,7 @@ class RezvanRadioService : Service() {
         if (ptr == 0L || peer.size != 8) return false
         val changed = if (allowed) com.rezvani.mesh.MeshCore.nativeApprovePeer(ptr, peer)
             else com.rezvani.mesh.MeshCore.nativeRevokePeer(ptr, peer)
+        if (changed && !allowed) radioController?.disconnectWifiNode(peer)
         return changed && saveEngineState()
     }
 
@@ -643,7 +654,7 @@ class RezvanRadioService : Service() {
                 com.rezvani.mesh.MeshCore.nativeReliableNextHop(enginePtr, recipient)
             } ?: return SendResult.NoReachablePeer
             val targetHex = target.joinToString("") { "%02x".format(it) }
-            if (!radio.ensureBleSender(targetHex)) return SendResult.NoReachablePeer
+            if (!radio.ensureTransportReady(targetHex)) return SendResult.NoReachablePeer
             val result = withContext(Dispatchers.IO) {
                 com.rezvani.mesh.MeshCore.nativeSendReliableMessage(
                     enginePtr, recipient, protocolMessageId, createdAtMs, 0, plaintext

@@ -33,6 +33,8 @@ class BlePacketSender(
         private const val WRITE_TIMEOUT_MS = 3000L
     }
 
+    internal fun queuedBytes(): Int = synchronized(lock) { queue.bytes }
+
     fun setCharacteristic(characteristic: BluetoothGattCharacteristic?) {
         synchronized(lock) {
             if (closed) return

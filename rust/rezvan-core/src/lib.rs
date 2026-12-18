@@ -840,6 +840,47 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDestroy(
 ) {
     REGISTRY.remove(core_ptr);
 }
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeWifiLinkProof(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    transcript: JByteArray,
+) -> jbyteArray {
+    let Ok(transcript) = jbytearray_to_array::<65>(&mut env, &transcript) else {
+        return std::ptr::null_mut();
+    };
+    if transcript[0] > 1 {
+        return std::ptr::null_mut();
+    }
+    let Some(proof) = with_engine(core_ptr, |engine| engine.wifi_link_proof(&transcript)) else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &proof).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeVerifyWifiLink(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    transcript: JByteArray,
+    proof: JByteArray,
+) -> jbyteArray {
+    let Ok(transcript) = jbytearray_to_array::<65>(&mut env, &transcript) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(proof) = jbytearray_to_array::<96>(&mut env, &proof) else {
+        return std::ptr::null_mut();
+    };
+    let Some(Some(peer)) = with_engine(core_ptr, |engine| {
+        engine.verify_wifi_link(&transcript, &proof)
+    }) else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &peer).unwrap_or(std::ptr::null_mut())
+}
+
 #[cfg(test)]
 mod registry_tests {
     use super::*;
