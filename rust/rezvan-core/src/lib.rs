@@ -8,6 +8,8 @@ use std::sync::{Arc, LazyLock};
 
 mod action;
 mod engine;
+mod emergency;
+mod managed_channel;
 mod persistence;
 mod power;
 mod relay_queue;
@@ -879,6 +881,26 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeVerifyWifiLink(
         return std::ptr::null_mut();
     };
     vec_to_jbytearray(&mut env, &peer).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeManagedChannelControl(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    op: jint,
+    data: JByteArray,
+) -> jbyteArray {
+    if env.get_array_length(&data).unwrap_or(i32::MAX) > 16384 {
+        return std::ptr::null_mut();
+    }
+    let Ok(data) = jbytearray_to_vec(&mut env, &data) else {
+        return std::ptr::null_mut();
+    };
+    let Some(Some(result)) = with_engine(core_ptr, |engine| engine.managed_channel_control(op, &data)) else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &result).unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]
