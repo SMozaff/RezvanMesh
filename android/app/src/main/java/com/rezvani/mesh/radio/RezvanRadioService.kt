@@ -453,6 +453,7 @@ class RezvanRadioService : Service() {
         deliveryJob = serviceScope.launch(Dispatchers.IO) {
             var ownerSeen: String? = null
             var lastClamp = 0L
+            var lastRetention = 0L
             while (isActive && !isDestroyed.get()) {
                 try {
                     val owner = ownNodeId?.joinToString("") { "%02x".format(it) }
@@ -464,6 +465,13 @@ class RezvanRadioService : Service() {
                             lastClamp = now
                         }
                         deliveryRepo.expireDirect(owner, now)
+                        if (now < lastRetention || now - lastRetention >= 3_600_000L) {
+                            lastRetention = now
+                            if (getSharedPreferences("rezvan_settings", Context.MODE_PRIVATE)
+                                    .getBoolean("auto_expire_incomplete_media", false)) {
+                                deliveryRepo.cleanupExpiredIncompleteTransfers(now - 30L * 24 * 60 * 60 * 1000)
+                            }
+                        }
                         for (row in deliveryRepo.dueDirect(owner, now, 8)) {
                             ensureActive()
                             if (isDestroyed.get() || ownNodeId?.joinToString("") { "%02x".format(it) } != owner) break
@@ -620,6 +628,19 @@ class RezvanRadioService : Service() {
         if (ptr == 0L || peer.size != 8) return null to false
         return com.rezvani.mesh.MeshCore.nativePeerFingerprint(ptr, peer) to
             com.rezvani.mesh.MeshCore.nativePeerIdentityChanged(ptr, peer)
+    }
+
+    fun peerContactPin(peer: ByteArray): ByteArray? {
+        val ptr = enginePtr
+        if (ptr == 0L || peer.size != 8) return null
+        return runCatching { com.rezvani.mesh.MeshCore.nativeContactPin(ptr, peer) }.getOrNull()
+    }
+
+    /** Native verification and durable pin precede UI verification status. */
+    fun pinContactCard(card: ByteArray): Boolean {
+        val ptr = enginePtr
+        if (ptr == 0L || card.size != 108) return false
+        return com.rezvani.mesh.MeshCore.nativePinContactCard(ptr, card) && saveEngineState()
     }
 
     /** Called after explicit user confirmation. A new announcement is required. */

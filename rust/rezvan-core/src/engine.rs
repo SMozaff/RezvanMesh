@@ -2214,6 +2214,17 @@ impl MeshEngine {
         self.sessions.key_bundle()
     }
 
+    pub fn contact_pin(&self, peer: &NodeId) -> Option<[u8; 32]> {
+        self.sessions.contact_pin(peer)
+    }
+
+    pub fn pin_contact_card(&mut self, wire: &[u8]) -> bool {
+        let Some((peer, key)) = crate::contact_qr::verify(wire) else {
+            return false;
+        };
+        peer != self.node_id && self.sessions.pin_contact(peer, key)
+    }
+
     pub fn peer_fingerprint(&self, peer: &NodeId) -> Option<[u8; 32]> {
         self.sessions.peer_fingerprint(peer)
     }

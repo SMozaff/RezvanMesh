@@ -28,7 +28,8 @@ internal object HistoryArchive {
     const val MAX_MESSAGES = 10_000
     private const val MAX_BYTES = 32 * 1024 * 1024
     private const val ITERATIONS = 600_000
-    private val MAGIC = byteArrayOf(82, 90, 72, 49) // RZH1
+    private val LEGACY_MAGIC = byteArrayOf(82, 90, 72, 49) // RZH1
+    private val MAGIC = byteArrayOf(82, 90, 72, 50) // RZH2: typed history
     private const val HEADER_BYTES = 4 + 16 + 12
 
     private class BoundedBytes : ByteArrayOutputStream() {
@@ -86,6 +87,7 @@ internal object HistoryArchive {
                 data.writeUTF(it.recipientNodeId.orEmpty())
                 data.writeLong(it.timestamp)
                 data.writeBoolean(it.isOutgoing)
+                data.writeByte(it.type)
                 data.writeUTF(it.content)
             }
         }
@@ -106,13 +108,15 @@ internal object HistoryArchive {
         val header = ByteArray(HEADER_BYTES)
         val stream = DataInputStream(input)
         stream.readFully(header)
-        require(header.copyOfRange(0, 4).contentEquals(MAGIC)) { "Unsupported archive format" }
+        val magic = header.copyOfRange(0, 4)
+        val legacy = magic.contentEquals(LEGACY_MAGIC)
+        require(legacy || magic.contentEquals(MAGIC)) { "Unsupported archive format" }
         val encrypted = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {
             val count = stream.read(buffer)
             if (count < 0) break
-            require(count <= MAX_BYTES + 16 - encrypted.size()) { "Archive exceeds capacity" }
+            require(count > 0 && count <= MAX_BYTES + 16 - encrypted.size()) { "Archive exceeds capacity" }
             encrypted.write(buffer, 0, count)
         }
         // Authenticate the entire file before parsing or touching Room.
@@ -135,7 +139,8 @@ internal object HistoryArchive {
                 val recipient = data.readUTF().ifEmpty { null }
                 val time = data.readLong()
                 val outgoing = data.readBoolean()
-                MessageEntity(id, conversation, sender, time, 0, data.readUTF(), outgoing,
+                val kind = if (legacy) DirectMedia.TEXT else data.readUnsignedByte()
+                MessageEntity(id, conversation, sender, time, kind, data.readUTF(), outgoing,
                     if (outgoing) MessageStatus.CANCELLED else MessageStatus.REMOTE_RECEIVED,
                     protocolMessageId = protocol, recipientNodeId = recipient)
             }
@@ -157,18 +162,44 @@ internal object HistoryArchive {
         }
         require(snapshot.messages.map { it.senderId to it.protocolMessageId }.toSet().size == snapshot.messages.size)
         snapshot.messages.forEach {
-            require(it.type == 0 && it.timestamp > 0 && it.id.length in 1..128)
+            require(it.timestamp > 0 && it.id.length in 1..128)
             require(MessageRepository.isNodeId(it.senderId) && validId(it.protocolMessageId.orEmpty()))
-            require(it.content.toByteArray(Charsets.UTF_8).size in 1..MessageRepository.MAX_DIRECT_TEXT_BYTES)
+            val wire = DirectMedia.toWire(it.type, it.content) ?: error("Invalid typed archive body")
             if (it.isOutgoing) {
                 require(it.senderId == snapshot.owner && MessageRepository.isNodeId(it.recipientNodeId.orEmpty()))
                 require(it.conversationId == it.recipientNodeId)
             } else {
                 val receipt = receipts[it.senderId to it.protocolMessageId] ?: error("Missing receipt")
                 require(it.conversationId == it.senderId && receipt.localMessageId == it.id && receipt.createdAtMs == it.timestamp)
-                require(receipt.bodyHash == null || receipt.bodyHash == digest(it.content))
+                require(receipt.bodyHash == DirectMedia.receiptHash(it.type, wire) ||
+                    (it.type == DirectMedia.TEXT && receipt.bodyHash == null))
             }
         }
+        multipartGroups(snapshot.messages).values.forEach { group ->
+            require(validCompleteGroup(group)) { "Incomplete or inconsistent multipart history" }
+        }
+        val media = snapshot.messages.filter { DirectMedia.isMedia(it.type) }
+        require(media.size <= MessageRepository.MAX_MEDIA_ROWS)
+        require(media.groupingBy { it.conversationId }.eachCount().values.all { it <= MessageRepository.MAX_MEDIA_PER_PEER })
+    }
+
+    /** Group by original sender and canonical transfer ID, never by display name. */
+    fun multipartGroups(messages: List<MessageEntity>): Map<Pair<String, String>, List<MessageEntity>> =
+        messages.filter { MultipartTransfer.isPart(it.type) }.groupBy { it.senderId to it.content.take(32) }
+
+    fun validCompleteGroup(group: List<MessageEntity>): Boolean {
+        val root = group.singleOrNull { it.type == MultipartTransfer.MANIFEST } ?: return false
+        val manifest = MultipartTransfer.manifestFromStored(root.content) ?: return false
+        if (root.protocolMessageId != manifest.id || group.size != manifest.count + 1) return false
+        val chunks = group.filter { it.type == MultipartTransfer.CHUNK }.map { row ->
+            if (row.senderId != root.senderId || row.conversationId != root.conversationId ||
+                row.isOutgoing != root.isOutgoing || row.timestamp != root.timestamp ||
+                row.recipientNodeId != root.recipientNodeId) return false
+            val chunk = MultipartTransfer.chunkFromStored(row.content) ?: return false
+            if (chunk.id != manifest.id || row.protocolMessageId != MultipartTransfer.chunkId(chunk.id, chunk.index)) return false
+            chunk
+        }
+        return MultipartTransfer.verify(manifest, chunks) != null
     }
 
     private fun validId(id: String): Boolean = ProtocolMessageId.toBytes(id)?.any { it != 0.toByte() } == true

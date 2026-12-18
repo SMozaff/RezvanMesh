@@ -58,7 +58,7 @@ interface MessageDao {
     @Query("SELECT * FROM direct_receipts ORDER BY senderId, protocolMessageId LIMIT :limit")
     suspend fun backupReceipts(limit: Int): List<DirectReceiptEntity>
 
-    @Query("SELECT * FROM messages WHERE type = 0 AND protocolMessageId IS NOT NULL AND (isOutgoing = 0 OR senderId = :owner) ORDER BY timestamp, id LIMIT :limit")
+    @Query("SELECT * FROM messages WHERE type IN (0, 8, 9, 10, 11) AND protocolMessageId IS NOT NULL AND (isOutgoing = 0 OR senderId = :owner) ORDER BY timestamp, id LIMIT :limit")
     suspend fun backupDirectHistory(owner: String, limit: Int): List<MessageEntity>
 
     @Query("SELECT COUNT(*) FROM direct_receipts")
@@ -198,7 +198,7 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId AND isOutgoing = 0 AND type != 11 AND status != 3")
     suspend fun getUnreadCount(conversationId: String): Int
 
-    @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId AND isOutgoing = 0 AND status != 3")
+    @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId AND isOutgoing = 0 AND type != 11 AND status != 3")
     fun getUnreadCountFlow(conversationId: String): Flow<Int>
 
     @Query("UPDATE messages SET status = 3 WHERE conversationId = :conversationId AND isOutgoing = 0 AND type != 11")
@@ -212,6 +212,9 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE timestamp < :olderThan AND type NOT IN (10, 11) AND NOT (deliveryManaged = 1 AND isOutgoing = 1 AND status IN (0, 1))")
     suspend fun deleteMessagesOlderThan(olderThan: Long): Int
+
+    @Query("SELECT * FROM messages WHERE type = 10 AND timestamp < :cutoff")
+    suspend fun oldTransferRoots(cutoff: Long): List<MessageEntity>
 
     @Query("SELECT * FROM messages WHERE senderId = :sender AND type = 11 AND substr(content, 1, 32) = :transferId")
     suspend fun transferChunks(sender: String, transferId: String): List<MessageEntity>

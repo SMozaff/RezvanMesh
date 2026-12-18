@@ -342,7 +342,11 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         check(receipts.size <= MAX_RECEIPTS && messages.size <= HistoryArchive.MAX_MESSAGES) {
             "History exceeds the supported archive capacity"
         }
-        HistorySnapshot(owner, receipts, messages)
+        // Incomplete incoming groups have durable receipts but no complete
+        // file. Archive tombstones, not partially decoded data or placeholders.
+        val complete = HistoryArchive.multipartGroups(messages).values
+            .filter(HistoryArchive::validCompleteGroup).flatten()
+        HistorySnapshot(owner, receipts, messages.filterNot { MultipartTransfer.isPart(it.type) } + complete)
     }
 
     /** Additive restore only. Existing rows/tombstones always win; no restored
@@ -361,7 +365,36 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
                 "Sender receipt capacity exceeded"
             }
         }
-        val archivedMessages = snapshot.messages.filterNot { it.isOutgoing }
+        // A multipart object is restored as a unit or not restored at all.
+        // Deleted objects are never resurrected through individual tombstones;
+        // a partial active overlap rejects the transaction rather than poisoning
+        // the durable outbox or reserving mismatched chunks.
+        val skipped = mutableSetOf<Pair<String, String?>>()
+        for (group in HistoryArchive.multipartGroups(snapshot.messages).values) {
+            val visible = group.map { row ->
+                messageDao.findBySenderAndProtocolMessageId(row.senderId, row.protocolMessageId!!)
+            }
+            if (visible.any { it != null }) {
+                check(visible.all { it != null }) { "Partial local transfer overlap" }
+                group.zip(visible).forEach { (archived, current) ->
+                    check(current != null && sameArchiveRow(archived, current)) { "Conflicting multipart history" }
+                }
+                check(HistoryArchive.validCompleteGroup(visible.filterNotNull())) { "Local transfer is incomplete" }
+                // A receipt missing from a complete local group is handled below.
+            } else if (group.any { byKey.containsKey(it.senderId to it.protocolMessageId!!) }) {
+                group.forEach { skipped.add(it.senderId to it.protocolMessageId) }
+            }
+        }
+        val newMedia = snapshot.messages.filter { row ->
+            DirectMedia.isMedia(row.type) && (row.senderId to row.protocolMessageId) !in skipped &&
+                (row.isOutgoing || !byKey.containsKey(row.senderId to row.protocolMessageId!!)) &&
+                messageDao.findBySenderAndProtocolMessageId(row.senderId, row.protocolMessageId!!) == null
+        }
+        check(messageDao.mediaCount() + newMedia.size <= MAX_MEDIA_ROWS) { "Media storage capacity exceeded" }
+        newMedia.groupingBy { it.conversationId }.eachCount().forEach { (peer, count) ->
+            check(messageDao.mediaCountForPeer(peer) + count <= MAX_MEDIA_PER_PEER) { "Peer media capacity exceeded" }
+        }
+        val archivedMessages = snapshot.messages.filterNot { it.isOutgoing || (it.senderId to it.protocolMessageId) in skipped }
             .associateBy { it.senderId to it.protocolMessageId }
         var inserted = 0
         for (receipt in snapshot.receipts) {
@@ -373,6 +406,12 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
                     "Conflicting receipt history"
                 }
                 // Respect local deletion: do not recreate a row for an existing tombstone.
+                // A visible row must still agree with the archived typed content.
+                val archived = archivedMessages[key]
+                if (archived != null) {
+                    val current = messageDao.findBySenderAndProtocolMessageId(receipt.senderId, receipt.protocolMessageId)
+                    if (current != null) check(sameArchiveRow(archived, current)) { "Conflicting receipt body" }
+                }
                 continue
             }
             val archived = archivedMessages[key]
@@ -394,11 +433,10 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             }
             messageDao.insertReceipt(receipt.copy(localMessageId = rowId))
         }
-        for (message in snapshot.messages.filter { it.isOutgoing }) {
+        for (message in snapshot.messages.filter { it.isOutgoing && (it.senderId to it.protocolMessageId) !in skipped }) {
             val existing = messageDao.findBySenderAndProtocolMessageId(owner, message.protocolMessageId!!)
             if (existing != null) {
-                check(existing.isOutgoing && existing.type == DirectMedia.TEXT && existing.content == message.content &&
-                    existing.timestamp == message.timestamp && existing.recipientNodeId == message.recipientNodeId) {
+                check(sameArchiveRow(message, existing)) {
                     "Conflicting outgoing history"
                 }
                 continue
@@ -411,6 +449,11 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         }
         inserted
     }
+
+    private fun sameArchiveRow(a: MessageEntity, b: MessageEntity): Boolean =
+        a.type == b.type && a.isOutgoing == b.isOutgoing && a.senderId == b.senderId &&
+            a.conversationId == b.conversationId && a.protocolMessageId == b.protocolMessageId &&
+            a.recipientNodeId == b.recipientNodeId && a.timestamp == b.timestamp && a.content == b.content
 
     suspend fun insertVoiceMessage(
         conversationId: String,
@@ -521,8 +564,42 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         messageDao.deleteConversation(conversationId)
     }
 
-    suspend fun cleanupOldMessages(olderThan: Long): Int =
-        messageDao.deleteMessagesOlderThan(olderThan)
+    /** Explicit group retention: never delete an active outbound transfer or
+     * only part of a file. Replay receipts remain even after payload deletion. */
+    suspend fun cleanupOldMessages(olderThan: Long): Int = database.withTransaction {
+        var deleted = messageDao.deleteMessagesOlderThan(olderThan)
+        for (root in messageDao.oldTransferRoots(olderThan)) {
+            val id = root.protocolMessageId ?: continue
+            val chunks = messageDao.transferChunks(root.senderId, id)
+            val group = listOf(root) + chunks
+            if (group.any { it.timestamp >= olderThan || (it.isOutgoing && it.deliveryManaged &&
+                    it.status in listOf(MessageStatus.QUEUED, MessageStatus.LOCAL_TRANSPORT_ACCEPTED)) }) continue
+            group.forEach { messageDao.deleteById(it.id) }
+            deleted += group.size
+        }
+        deleted
+    }
+
+    /** Opt-in maintenance only removes old incomplete/failed groups, not
+     * delivered files or active outbound rows. Receipt tombstones are retained. */
+    suspend fun cleanupExpiredIncompleteTransfers(olderThan: Long): Int = database.withTransaction {
+        var deleted = 0
+        for (root in messageDao.oldTransferRoots(olderThan)) {
+            val id = root.protocolMessageId ?: continue
+            val group = listOf(root) + messageDao.transferChunks(root.senderId, id)
+            if (group.any { it.timestamp >= olderThan || (it.isOutgoing && it.deliveryManaged &&
+                    it.status in listOf(MessageStatus.QUEUED, MessageStatus.LOCAL_TRANSPORT_ACCEPTED)) }) continue
+            val complete = if (root.isOutgoing) {
+                !root.deliveryManaged || (group.all { it.remoteReceivedAtMs != null } && HistoryArchive.validCompleteGroup(group))
+            } else HistoryArchive.validCompleteGroup(group)
+            if (complete) continue
+            group.forEach { messageDao.deleteById(it.id) }
+            deleted += group.size
+        }
+        deleted
+    }
+
+    suspend fun mediaUsage(): Int = messageDao.mediaCount()
 
     suspend fun getMessagesPaginated(
         conversationId: String,

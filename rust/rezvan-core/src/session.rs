@@ -61,6 +61,8 @@ pub struct PersistedSessionState {
     #[serde(default)]
     pub changed_peers: Vec<NodeId>,
     #[serde(default)]
+    pub contact_pins: Vec<(NodeId, [u8; 32])>,
+    #[serde(default)]
     pub session_created_ms: Vec<(NodeId, u64)>,
     #[serde(default)]
     pub expired_peers: Vec<NodeId>,
@@ -121,6 +123,7 @@ pub struct SessionManager {
     alternate_sessions: HashMap<NodeId, Session>,
     revoked_peers: HashSet<NodeId>,
     changed_peers: HashSet<NodeId>,
+    contact_pins: HashMap<NodeId, [u8; 32]>,
     session_created_ms: HashMap<NodeId, u64>,
     expired_peers: HashSet<NodeId>, // peers' advertised key bundles
     /// Per-channel shared symmetric keys for group messaging (see
@@ -177,6 +180,7 @@ impl SessionManager {
             alternate_sessions: HashMap::new(),
             revoked_peers: HashSet::new(),
             changed_peers: HashSet::new(),
+            contact_pins: HashMap::new(),
             session_created_ms: HashMap::new(),
             expired_peers: HashSet::new(),
             channel_keys: HashMap::new(),
@@ -478,6 +482,15 @@ impl SessionManager {
         x25519_id.copy_from_slice(&bundle[64..96]);
         ed25519_id.copy_from_slice(&bundle[96..128]);
 
+        if self
+            .contact_pins
+            .get(peer)
+            .is_some_and(|expected| expected != &ed25519_id)
+        {
+            self.changed_peers.insert(*peer);
+            return false;
+        }
+
         // A changed Olm or mesh identity requires explicit local approval.
         // A new one-time key for the same identity is an ordinary refresh.
         if let Some(old) = self.peer_keys.get(peer) {
@@ -534,9 +547,35 @@ impl SessionManager {
     /// The peer's mesh Ed25519 identity key, for verifying MeshPacketHeader
     /// signatures. `None` if no KeyAnnouncement has been received yet.
     /// A link proof authenticates key ownership, not contact trust or an Olm session.
+    pub fn contact_pin(&self, peer: &NodeId) -> Option<[u8; 32]> {
+        self.contact_pins.get(peer).copied()
+    }
+
+    pub fn pin_contact(&mut self, peer: NodeId, key: [u8; 32]) -> bool {
+        if peer == [0; 8]
+            || rezvan_common::compute_node_id(&key) != peer
+            || self.revoked_peers.contains(&peer)
+            || self.changed_peers.contains(&peer)
+            || self
+                .contact_pins
+                .get(&peer)
+                .is_some_and(|old| old != &key)
+            || self
+                .peer_keys
+                .get(&peer)
+                .is_some_and(|old| old.ed25519_identity != key)
+            || (!self.contact_pins.contains_key(&peer) && self.contact_pins.len() >= MAX_PEER_KEYS)
+        {
+            return false;
+        }
+        self.contact_pins.insert(peer, key);
+        true
+    }
+
     pub fn link_peer_allowed(&self, peer: &NodeId, public: &[u8; 32]) -> bool {
         !self.revoked_peers.contains(peer)
             && !self.changed_peers.contains(peer)
+            && self.contact_pins.get(peer).is_none_or(|key| key == public)
             && self
                 .peer_keys
                 .get(peer)
@@ -643,6 +682,7 @@ impl SessionManager {
         self.expired_peers.remove(peer);
         self.revoked_peers.remove(peer);
         self.changed_peers.remove(peer);
+        self.contact_pins.remove(peer);
         self.peer_keys.remove(peer);
         self.sessions.remove(peer);
         self.alternate_sessions.remove(peer);
@@ -778,6 +818,7 @@ impl SessionManager {
             revoked_peers,
             expired_peers: self.expired_peers.iter().copied().collect(),
             changed_peers: self.changed_peers.iter().copied().collect(),
+            contact_pins: self.contact_pins.iter().map(|(p, k)| (*p, *k)).collect(),
             session_created_ms: self
                 .session_created_ms
                 .iter()
@@ -804,6 +845,7 @@ impl SessionManager {
         if state.peer_keys.len() > MAX_PEER_KEYS
             || state.session_pickles.len() > MAX_PEER_KEYS
             || state.alternate_pickles.len() > MAX_PEER_KEYS
+            || state.contact_pins.len() > MAX_PEER_KEYS
         {
             return Err("peer state exceeds capacity".into());
         }
@@ -844,6 +886,18 @@ impl SessionManager {
             );
         }
 
+        let mut contact_pins = HashMap::new();
+        for (peer, key) in state.contact_pins {
+            if peer == [0; 8]
+                || rezvan_common::compute_node_id(&key) != peer
+                || contact_pins.insert(peer, key).is_some()
+                || peer_keys
+                    .get(&peer)
+                    .is_some_and(|known| known.ed25519_identity != key)
+            {
+                return Err("invalid contact pin".into());
+            }
+        }
         let channel_keys = state.channel_keys.into_iter().collect();
 
         // Intersect the persisted ids with the keys the *restored* account
@@ -872,6 +926,7 @@ impl SessionManager {
             self.session_created_ms.entry(*peer).or_insert_with(now_ms);
         }
         self.peer_keys = peer_keys;
+        self.contact_pins = contact_pins;
         self.channel_keys = channel_keys;
         self.epoch_key = state.epoch_key;
         self.epoch_number = state.epoch_number;
@@ -1044,6 +1099,24 @@ mod tests {
         );
         assert!(engine.channel_key(9).is_none());
         assert!(engine.channel_key_ids().is_empty());
+    }
+
+    #[test]
+    fn contact_pin_survives_restart_and_requires_explicit_reset() {
+        let own = generate_identity(&[9; 32]);
+        let remote = generate_identity(&[8; 32]);
+        let peer = rezvan_common::compute_node_id(&remote.public_ed25519);
+        let mut manager = SessionManager::new(Box::new(SodiumCryptoProvider), own.clone());
+        assert!(manager.pin_contact(peer, remote.public_ed25519));
+        assert!(!manager.link_peer_allowed(&peer, &[1; 32]));
+        let snapshot = manager.export_state().unwrap();
+        let mut restored = SessionManager::new(Box::new(SodiumCryptoProvider), own);
+        restored.import_state(snapshot).unwrap();
+        assert_eq!(restored.contact_pin(&peer), Some(remote.public_ed25519));
+        assert!(restored.link_peer_allowed(&peer, &remote.public_ed25519));
+        assert!(!restored.link_peer_allowed(&peer, &[1; 32]));
+        restored.allow_peer(&peer);
+        assert!(restored.contact_pin(&peer).is_none());
     }
 
     #[test]
