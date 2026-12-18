@@ -1334,27 +1334,38 @@ impl MeshEngine {
                         // Gate 1 envelopes carry a stable application ID inside
                         // the ciphertext. Legacy plaintext remains readable but
                         // cannot produce a receipt acknowledgement.
-                        let (protocol_message_id, created_at_ms, content) =
+                        let (protocol_message_id, created_at_ms, message_type, content) =
                             if plain.starts_with(&rezvan_common::DIRECT_ENVELOPE_MAGIC) {
                                 match DirectMessageEnvelopeV1::deserialize(&plain) {
-                                    Some(envelope) => (
-                                        Some(envelope.message_id),
-                                        envelope.created_at_ms,
-                                        envelope.body,
-                                    ),
+                                    Some(envelope) => {
+                                        if envelope.message_kind != 0
+                                            && (header.packet_type != PACKET_TYPE_SIGNED_DIRECT
+                                                || !self
+                                                    .sessions
+                                                    .supports_direct_media(&header.originator))
+                                        {
+                                            return (None, Vec::new());
+                                        }
+                                        (
+                                            Some(envelope.message_id),
+                                            envelope.created_at_ms,
+                                            envelope.message_kind,
+                                            envelope.body,
+                                        )
+                                    }
                                     None => return (None, Vec::new()),
                                 }
                             } else if header.packet_type == PACKET_TYPE_SIGNED_DIRECT {
                                 return (None, Vec::new());
                             } else {
-                                (None, timestamp / 1_000, plain)
+                                (None, timestamp / 1_000, 0, plain)
                             };
                         return (
                             Some(DecryptedMessage {
                                 conversation_id: [0u8; 16],
                                 sender_id: header.originator,
                                 timestamp: created_at_ms,
-                                message_type: 0,
+                                message_type,
                                 protocol_message_id,
                                 content,
                             }),
@@ -1751,9 +1762,7 @@ impl MeshEngine {
             || *recipient == [0u8; 8]
             || message_id == [0u8; 16]
             || created_at_ms == 0
-            || message_kind != 0
-            || body.is_empty()
-            || body.len() > 16 * 1024
+            || !rezvan_common::valid_direct_body(message_kind, body)
             || !self.sessions.supports_message_id_ack(recipient)
         {
             return Vec::new();
@@ -1779,6 +1788,18 @@ impl MeshEngine {
     ) -> Vec<Action> {
         // Capability-negotiated fallback keeps legacy peers interoperable.
         // Android still retains its local UUID, but no receipt is implied.
+        if !rezvan_common::valid_direct_body(message_kind, body) {
+            return Vec::new();
+        }
+        let next_hop = self.reliable_next_hop(recipient);
+        if message_kind != 0
+            && (!self.sessions.supports_direct_media(recipient)
+                || !self.sessions.supports_message_id_ack(recipient)
+                || !self.sessions.supports_signed_direct(recipient)
+                || !self.sessions.supports_signed_direct(&next_hop))
+        {
+            return Vec::new();
+        }
         if !self.sessions.supports_message_id_ack(recipient) {
             return self.send_message(recipient, body, message_kind);
         }
@@ -3046,6 +3067,45 @@ mod tests {
             ack_events.as_slice(),
             [Action::MessageAcknowledged { message_id: id, ack_sender }] if *id == message_id && *ack_sender == bob.node_id
         ));
+    }
+
+    #[test]
+    fn typed_media_enters_durable_room_journal() {
+        let mut alice = make_engine(1);
+        let mut bob = make_engine(2);
+        exchange_key_announcements(&mut alice, &mut bob);
+        // SHA-256("abc") in the cross-language RZM1 framing.
+        let mut body = b"RZM1\x02\x00\x00\x00\x03".to_vec();
+        for pair in b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            .chunks_exact(2)
+        {
+            body.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+        }
+        body.extend_from_slice(b"abc");
+        let id = [42; 16];
+        let actions = alice.send_reliable_message(
+            &bob.node_id,
+            id,
+            1000,
+            rezvan_common::DIRECT_KIND_ATTACHMENT,
+            &body,
+        );
+        let Action::SendBlePacket { data, .. } = &actions[0] else {
+            panic!("expected signed media");
+        };
+        bob.process_incoming_durable(data, -55, 1000);
+        let mut restarted = make_engine(2);
+        restarted.import_state(bob.export_state().unwrap()).unwrap();
+        let pending = restarted.peek_room_event();
+        let [Action::NotifyUi { decrypted_message }] = pending.as_slice() else {
+            panic!("expected durable media");
+        };
+        assert_eq!(
+            decrypted_message.message_type,
+            rezvan_common::DIRECT_KIND_ATTACHMENT
+        );
+        assert_eq!(decrypted_message.protocol_message_id, Some(id));
+        assert_eq!(decrypted_message.content, body);
     }
 
     #[test]

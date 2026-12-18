@@ -21,6 +21,7 @@ import com.rezvani.mesh.MeshServiceConnection
 import com.rezvani.mesh.data.AppDatabase
 import com.rezvani.mesh.data.DbKeyProvider
 import com.rezvani.mesh.data.entities.MessageStatus
+import com.rezvani.mesh.data.repositories.DirectMedia
 import com.rezvani.mesh.data.repositories.MessageRepository
 import com.rezvani.mesh.data.repositories.ProtocolMessageId
 import com.rezvani.mesh.data.repositories.DeliveryRetryPolicy
@@ -471,15 +472,15 @@ class RezvanRadioService : Service() {
                             val attempt = deliveryRepo.claimDirect(row, owner, attemptAt, attemptAt + backoff) ?: continue
                             val peer = row.recipientNodeId.orEmpty()
                             val messageId = ProtocolMessageId.toBytes(row.protocolMessageId.orEmpty())
-                            val body = row.content.toByteArray(Charsets.UTF_8)
+                            val body = DirectMedia.toWire(row.type, row.content)
                             if (!MessageRepository.isNodeId(peer) || peer == owner || messageId == null ||
-                                body.isEmpty() || body.size > MessageRepository.MAX_DIRECT_TEXT_BYTES || row.timestamp <= 0) {
+                                body == null || row.timestamp <= 0) {
                                 deliveryRepo.finishDirectAttempt(row.id, owner, attempt, MessageStatus.FAILED)
                                 continue
                             }
                             val recipient = ByteArray(8) { peer.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
                             if (!deliveryRepo.isDirectClaimActive(row.id, owner, attempt)) continue
-                            val result = sendMessage(recipient, messageId, row.timestamp, body) {
+                            val result = sendMessage(recipient, messageId, row.timestamp, row.type, body) {
                                 deliveryRepo.isDirectClaimActive(row.id, owner, attempt)
                             }
                             if (result is SendResult.Queued) {
@@ -644,6 +645,7 @@ class RezvanRadioService : Service() {
         recipient: ByteArray,
         protocolMessageId: ByteArray,
         createdAtMs: Long,
+        kind: Int,
         plaintext: ByteArray,
         stillActive: suspend () -> Boolean
     ): SendResult {
@@ -658,7 +660,7 @@ class RezvanRadioService : Service() {
             if (!radio.ensureTransportReady(targetHex)) return SendResult.NoReachablePeer
             val result = withContext(Dispatchers.IO) {
                 com.rezvani.mesh.MeshCore.nativeSendReliableMessage(
-                    enginePtr, recipient, protocolMessageId, createdAtMs, 0, plaintext
+                    enginePtr, recipient, protocolMessageId, createdAtMs, kind, plaintext
                 )
             } ?: return SendResult.Failed("Peer does not yet support reliable delivery or has no session")
             if (!withContext(Dispatchers.IO) { saveEngineState() }) return SendResult.Failed("Cannot persist send state")

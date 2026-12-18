@@ -3,6 +3,10 @@
 package com.rezvani.mesh.ui.viewmodel
 
 import android.app.Application
+import android.net.Uri
+import com.rezvani.mesh.data.repositories.DirectMedia
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rezvani.mesh.MeshServiceConnection
@@ -105,6 +109,49 @@ class ChatDetailViewModel(application: Application) : AndroidViewModel(applicati
                 _sendError.value = e.message ?: "Message could not be queued"
             } finally {
                 _isSending.value = false
+            }
+        }
+    }
+
+    fun sendAttachment(conversationId: String, uri: Uri) {
+        viewModelScope.launch {
+            if (_isSending.value) return@launch
+            _isSending.value = true
+            _sendError.value = null
+            try {
+                val owner = MeshServiceConnection.ownNodeId.value?.joinToString("") { "%02x".format(it) }
+                    ?: error("Start the mesh service to establish your local identity.")
+                val bytes = withContext(Dispatchers.IO) {
+                    val stream = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?: error("Cannot open attachment")
+                    stream.use { DirectMedia.readBounded(it) }
+                }
+                messageRepo.insertDirectMediaMessage(conversationId.lowercase(), owner, DirectMedia.ATTACHMENT, bytes)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _sendError.value = e.message ?: "Attachment could not be queued"
+            } finally {
+                _isSending.value = false
+            }
+        }
+    }
+
+    /** Explicit export only; no supplied path or file type is trusted. */
+    fun saveMedia(message: MessageEntity, uri: Uri) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val wire = DirectMedia.toWire(message.type, message.content) ?: error("Invalid stored media")
+                    val payload = DirectMedia.payload(message.type, wire) ?: error("Invalid stored media")
+                    val stream = getApplication<Application>().contentResolver.openOutputStream(uri, "w")
+                        ?: error("Cannot open destination")
+                    stream.use { it.write(payload); it.flush() }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _sendError.value = "Could not save media. Discard any partial export."
             }
         }
     }

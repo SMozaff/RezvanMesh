@@ -20,6 +20,38 @@ pub const ACK_CODE_RECEIVED: u8 = 0x01;
 pub const CAPABILITY_FORMAT_VERSION: u8 = 0x01;
 pub const CAP_MESSAGE_ID_AND_ACK: u32 = 1;
 pub const CAP_SIGNED_DIRECT: u32 = 2;
+pub const CAP_DIRECT_MEDIA: u32 = 4;
+pub const DIRECT_KIND_TEXT: u8 = 0;
+pub const DIRECT_KIND_VOICE: u8 = 8;
+pub const DIRECT_KIND_ATTACHMENT: u8 = 9;
+pub const MAX_DIRECT_BODY: usize = 16 * 1024;
+pub const MAX_MEDIA_PAYLOAD: usize = 8 * 1024;
+pub const MEDIA_HEADER_SIZE: usize = 41;
+
+/// RZM1: magic, format (1=MP4 audio, 2=opaque file), u32 BE length,
+/// SHA-256 of payload, then exact payload. No paths or externally fetched data.
+pub fn valid_direct_body(kind: u8, body: &[u8]) -> bool {
+    if kind == DIRECT_KIND_TEXT {
+        return !body.is_empty()
+            && body.len() <= MAX_DIRECT_BODY
+            && std::str::from_utf8(body).is_ok();
+    }
+    let format = match kind {
+        DIRECT_KIND_VOICE => 1,
+        DIRECT_KIND_ATTACHMENT => 2,
+        _ => return false,
+    };
+    if body.len() <= MEDIA_HEADER_SIZE
+        || body.len() > MEDIA_HEADER_SIZE + MAX_MEDIA_PAYLOAD
+        || &body[..4] != b"RZM1"
+        || body[4] != format
+    {
+        return false;
+    }
+    let payload = &body[MEDIA_HEADER_SIZE..];
+    let length = u32::from_be_bytes([body[5], body[6], body[7], body[8]]) as usize;
+    length == payload.len() && Sha256::digest(payload)[..] == body[9..MEDIA_HEADER_SIZE]
+}
 
 /// Encrypted payload carried by a Gate 1 direct-message packet. The message
 /// identity is inside the existing Olm ciphertext so relays cannot correlate
@@ -36,7 +68,10 @@ impl DirectMessageEnvelopeV1 {
     pub const HEADER_SIZE: usize = 32;
 
     pub fn serialize(&self) -> Option<Vec<u8>> {
-        if self.message_kind != 0 || self.message_id == [0u8; 16] {
+        if self.message_id == [0u8; 16]
+            || self.created_at_ms == 0
+            || !valid_direct_body(self.message_kind, &self.body)
+        {
             return None;
         }
         let body_len: u32 = self.body.len().try_into().ok()?;
@@ -55,7 +90,7 @@ impl DirectMessageEnvelopeV1 {
         if data.len() < Self::HEADER_SIZE || data[0..2] != DIRECT_ENVELOPE_MAGIC {
             return None;
         }
-        if data[2] != DIRECT_ENVELOPE_VERSION || data[3] != 0 {
+        if data[2] != DIRECT_ENVELOPE_VERSION {
             return None;
         }
         let mut message_id = [0u8; 16];
@@ -65,13 +100,15 @@ impl DirectMessageEnvelopeV1 {
         }
         let created_at_ms = u64::from_be_bytes(data[20..28].try_into().ok()?);
         let body_len = u32::from_be_bytes(data[28..32].try_into().ok()?) as usize;
-        if data.len() != Self::HEADER_SIZE.checked_add(body_len)? {
+        if created_at_ms == 0 || data.len() != Self::HEADER_SIZE.checked_add(body_len)? {
+            return None;
+        }
+        if !valid_direct_body(data[3], &data[32..]) {
             return None;
         }
         let body = data[32..].to_vec();
-        std::str::from_utf8(&body).ok()?;
         Some(Self {
-            message_kind: 0,
+            message_kind: data[3],
             message_id,
             created_at_ms,
             body,
@@ -671,6 +708,32 @@ mod tests {
         .unwrap();
         wire[31] = 2;
         assert!(DirectMessageEnvelopeV1::deserialize(&wire).is_none());
+    }
+
+    #[test]
+    fn typed_media_roundtrip_rejects_kind_length_and_digest_conflicts() {
+        let payload = b"binary\x00\xff";
+        let mut body = b"RZM1\x02".to_vec();
+        body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(&Sha256::digest(payload));
+        body.extend_from_slice(payload);
+        let mut envelope = DirectMessageEnvelopeV1 {
+            message_kind: DIRECT_KIND_ATTACHMENT,
+            message_id: [7; 16],
+            created_at_ms: 100,
+            body,
+        };
+        let wire = envelope.serialize().unwrap();
+        assert_eq!(
+            DirectMessageEnvelopeV1::deserialize(&wire),
+            Some(envelope.clone())
+        );
+        envelope.message_kind = DIRECT_KIND_VOICE;
+        assert!(envelope.serialize().is_none());
+        let mut corrupt = wire.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(DirectMessageEnvelopeV1::deserialize(&corrupt).is_none());
+        assert!(DirectMessageEnvelopeV1::deserialize(&wire[..wire.len() - 1]).is_none());
     }
 
     #[test]

@@ -1,5 +1,9 @@
 package com.rezvani.mesh.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.AttachFile
+import com.rezvani.mesh.data.repositories.DirectMedia
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,6 +49,15 @@ fun ChatDetailScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var messageText by remember { mutableStateOf("") }
+    var pendingSave by remember { mutableStateOf<MessageEntity?>(null) }
+    val attachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.sendAttachment(conversationId, uri)
+    }
+    val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val message = pendingSave
+        pendingSave = null
+        if (uri != null && message != null) viewModel.saveMedia(message, uri)
+    }
     val identity by viewModel.identity.collectAsState()
     var showIdentity by remember { mutableStateOf(false) }
     var confirmRevoke by remember { mutableStateOf(false) }
@@ -135,6 +148,9 @@ fun ChatDetailScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    IconButton(enabled = !isSending, onClick = { attachmentPicker.launch(arrayOf("*/*")) }) {
+                        Icon(Icons.Default.AttachFile, contentDescription = "Attach small file (up to 8 KiB)")
+                    }
                     OutlinedTextField(
                         value = messageText,
                         onValueChange = { messageText = it },
@@ -193,7 +209,13 @@ fun ChatDetailScreen(
                             } else {
                                 null
                             },
-                            onCancel = { viewModel.cancelMessage(message) }
+                            onCancel = { viewModel.cancelMessage(message) },
+                            onSaveMedia = if (DirectMedia.isMedia(message.type)) {
+                                {
+                                    pendingSave = message
+                                    savePicker.launch(if (message.type == DirectMedia.VOICE) "voice.m4a" else "attachment.bin")
+                                }
+                            } else null
                         )
                     }
                 }
@@ -203,7 +225,12 @@ fun ChatDetailScreen(
 }
 
 @Composable
-fun MessageBubble(message: MessageEntity, onRetry: (() -> Unit)? = null, onCancel: (() -> Unit)? = null) {
+fun MessageBubble(
+    message: MessageEntity,
+    onRetry: (() -> Unit)? = null,
+    onCancel: (() -> Unit)? = null,
+    onSaveMedia: (() -> Unit)? = null
+) {
     val isOutgoing = message.isOutgoing
     val dateFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val timeString = dateFormat.format(Date(message.timestamp))
@@ -226,13 +253,16 @@ fun MessageBubble(message: MessageEntity, onRetry: (() -> Unit)? = null, onCance
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
                 Text(
-                    text = message.content,
+                    text = if (DirectMedia.isMedia(message.type)) DirectMedia.label(message.type, message.content) else message.content,
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (isOutgoing)
                         MaterialTheme.colorScheme.onPrimaryContainer
                     else
                         MaterialTheme.colorScheme.onSecondaryContainer
                 )
+                if (onSaveMedia != null) {
+                    TextButton(onClick = onSaveMedia) { Text("Save file") }
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),

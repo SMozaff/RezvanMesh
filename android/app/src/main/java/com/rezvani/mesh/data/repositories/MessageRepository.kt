@@ -10,7 +10,6 @@ import com.rezvani.mesh.data.entities.MessageStatus
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
-import java.security.MessageDigest
 
 /**
  * Repository for persisted messages. Gate 1 keeps the local primary key and
@@ -25,6 +24,8 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
     companion object {
         const val MAX_DIRECT_TEXT_BYTES = 16 * 1024
         const val MAX_PENDING_DIRECT = 1024
+        const val MAX_MEDIA_ROWS = 2048
+        const val MAX_MEDIA_PER_PEER = 128
         const val MAX_RECEIPTS = 100_000
         const val MAX_RECEIPTS_PER_SENDER = 10_000
         fun isNodeId(value: String): Boolean = value.matches(Regex("^[0-9a-f]{16}$")) && value != "0000000000000000"
@@ -74,12 +75,32 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         recipientNodeId: String,
         text: String,
         localNodeId: String
+    ): MessageEntity = insertDirectMessage(conversationId, recipientNodeId, text, localNodeId, DirectMedia.TEXT)
+
+    suspend fun insertDirectMediaMessage(
+        recipientNodeId: String,
+        localNodeId: String,
+        kind: Int,
+        bytes: ByteArray
+    ): MessageEntity = insertDirectMessage(
+        recipientNodeId, recipientNodeId, DirectMedia.encode(kind, bytes), localNodeId, kind
+    )
+
+    private suspend fun insertDirectMessage(
+        conversationId: String,
+        recipientNodeId: String,
+        content: String,
+        localNodeId: String,
+        kind: Int
     ): MessageEntity = database.withTransaction {
         require(isNodeId(localNodeId) && isNodeId(recipientNodeId) && localNodeId != recipientNodeId) {
             "A valid local identity and remote contact are required"
         }
-        require(text.isNotBlank() && text.toByteArray(Charsets.UTF_8).size <= MAX_DIRECT_TEXT_BYTES) {
-            "Direct message must contain 1–$MAX_DIRECT_TEXT_BYTES UTF-8 bytes"
+        require(DirectMedia.toWire(kind, content) != null && (kind != DirectMedia.TEXT || content.isNotBlank())) {
+            "Invalid direct message payload"
+        }
+        if (DirectMedia.isMedia(kind)) {
+            check(mediaCapacityAvailable(recipientNodeId)) { "Media storage capacity reached; delete old media first" }
         }
         check(messageDao.pendingCount(localNodeId) < MAX_PENDING_DIRECT) {
             "Outbound message queue is full"
@@ -89,8 +110,8 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             conversationId = conversationId,
             senderId = localNodeId,
             timestamp = System.currentTimeMillis(),
-            type = 0,
-            content = text,
+            type = kind,
+            content = content,
             isOutgoing = true,
             status = MessageStatus.QUEUED,
             protocolMessageId = ProtocolMessageId.generateHex(),
@@ -101,6 +122,9 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         messageDao.insert(message)
         message
     }
+
+    private suspend fun mediaCapacityAvailable(peer: String): Boolean =
+        messageDao.mediaCount() < MAX_MEDIA_ROWS && messageDao.mediaCountForPeer(peer) < MAX_MEDIA_PER_PEER
 
     /** Single service worker claims a bounded batch before making any native call. */
     suspend fun dueDirect(owner: String, now: Long, limit: Int): List<MessageEntity> =
@@ -123,7 +147,7 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         val row = messageDao.findById(id) ?: return@withTransaction false
         if (!isNodeId(row.recipientNodeId.orEmpty()) || row.recipientNodeId == owner ||
             ProtocolMessageId.toBytes(row.protocolMessageId.orEmpty()) == null ||
-            row.content.isBlank() || row.content.toByteArray(Charsets.UTF_8).size > MAX_DIRECT_TEXT_BYTES) {
+            DirectMedia.toWire(row.type, row.content) == null || (row.type == DirectMedia.TEXT && row.content.isBlank())) {
             return@withTransaction false
         }
         messageDao.retryDirect(id, owner, System.currentTimeMillis()) == 1
@@ -148,16 +172,19 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         senderId: String,
         protocolMessageId: String,
         timestamp: Long,
-        content: String
+        content: String,
+        kind: Int = DirectMedia.TEXT
     ): InboundDirectMessageResult = database.withTransaction {
-        require(isNodeId(senderId) && ProtocolMessageId.toBytes(protocolMessageId) != null)
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(content.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        require(isNodeId(senderId) && ProtocolMessageId.toBytes(protocolMessageId) != null && timestamp > 0)
+        val wire = DirectMedia.toWire(kind, content)
+            ?: return@withTransaction InboundDirectMessageResult(false, "", false)
+        val digest = DirectMedia.receiptHash(kind, wire)
         val receipt = messageDao.findReceipt(senderId, protocolMessageId)
         if (receipt != null) {
             val existing = if (receipt.bodyHash == null) messageDao.findById(receipt.localMessageId) else null
             val matches = receipt.createdAtMs == timestamp &&
-                (receipt.bodyHash == digest || (receipt.bodyHash == null && existing?.content == content))
+                (receipt.bodyHash == digest || (receipt.bodyHash == null && kind == DirectMedia.TEXT &&
+                    existing?.type == kind && existing?.content == content))
             if (matches && receipt.bodyHash == null) messageDao.updateReceipt(receipt.copy(bodyHash = digest))
             return@withTransaction InboundDirectMessageResult(false, receipt.localMessageId, matches)
         }
@@ -169,16 +196,19 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         }
         val existing = messageDao.findBySenderAndProtocolMessageId(senderId, protocolMessageId)
         if (existing != null) {
-            val matches = !existing.isOutgoing && existing.timestamp == timestamp && existing.content == content
+            val matches = !existing.isOutgoing && existing.timestamp == timestamp && existing.type == kind && existing.content == content
             if (matches) messageDao.insertReceipt(DirectReceiptEntity(senderId, protocolMessageId, existing.id, timestamp, digest))
             return@withTransaction InboundDirectMessageResult(false, existing.id, matches)
+        }
+        if (DirectMedia.isMedia(kind) && !mediaCapacityAvailable(senderId)) {
+            return@withTransaction InboundDirectMessageResult(false, "", false)
         }
         val message = MessageEntity(
             id = UUID.randomUUID().toString(),
             conversationId = senderId,
             senderId = senderId,
             timestamp = timestamp,
-            type = 0,
+            type = kind,
             content = content,
             isOutgoing = false,
             status = MessageStatus.REMOTE_RECEIVED,
@@ -237,8 +267,8 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
             val visible = messageDao.findBySenderAndProtocolMessageId(receipt.senderId, receipt.protocolMessageId)
             val rowId = if (visible != null) {
                 check(!visible.isOutgoing && visible.timestamp == receipt.createdAtMs &&
-                    (receipt.bodyHash == HistoryArchive.digest(visible.content) ||
-                        (receipt.bodyHash == null && archived?.content == visible.content))) {
+                    ((receipt.bodyHash != null && receipt.bodyHash == DirectMedia.toWire(visible.type, visible.content)?.let { DirectMedia.receiptHash(visible.type, it) }) ||
+                        (receipt.bodyHash == null && visible.type == DirectMedia.TEXT && archived?.content == visible.content))) {
                     "Conflicting visible message"
                 }
                 visible.id
@@ -255,7 +285,7 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
         for (message in snapshot.messages.filter { it.isOutgoing }) {
             val existing = messageDao.findBySenderAndProtocolMessageId(owner, message.protocolMessageId!!)
             if (existing != null) {
-                check(existing.isOutgoing && existing.content == message.content &&
+                check(existing.isOutgoing && existing.type == DirectMedia.TEXT && existing.content == message.content &&
                     existing.timestamp == message.timestamp && existing.recipientNodeId == message.recipientNodeId) {
                     "Conflicting outgoing history"
                 }
