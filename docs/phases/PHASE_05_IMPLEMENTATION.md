@@ -17,11 +17,14 @@
   a new trusted session, or a confidentiality guarantee. Mesh packet authentication
   remains mandatory. Top-level packets must match the authenticated immediate hop;
   signed nested relay envelopes preserve end-to-end identity. Legacy unsigned
-  forwarding with a different originator is unsupported on Wi-Fi.
+  forwarding with a different originator is excluded from Wi-Fi admission. It
+  may still use the existing BLE path.
 * Up to eight Wi-Fi sockets (including handshakes), 64 packets and 512 KiB per
   ready link including in-flight data, 65,535 bytes per frame, 10s handshake and
   write deadlines, existing bounded ingress framing/rates, 128 service ingress
-  tasks across transports. Link teardown closes sockets and discards volatile
+  tasks across transports. Egress is paced to half the receive window limits;
+  socket handshake duration, local write rate, and admission counters are
+  observable. Link teardown closes sockets and discards volatile
   queues; native/Room retry owns durable messages. No local acceptance is a
   delivery acknowledgement. Do not retry an ambiguous socket write on another
   radio at the transport layer.
