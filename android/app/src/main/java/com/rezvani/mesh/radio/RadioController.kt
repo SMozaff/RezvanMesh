@@ -11,12 +11,8 @@ interface RadioController {
     fun sendBlePacket(peerMacAddress: String, data: ByteArray): Boolean
     fun disconnectPeer(peerMacAddress: String)
 
-    /**
-     * Queue a logical packet for every live GATT sender.
-     *
-     * [SendResult.Queued] confirms local queue acceptance only; it is not a
-     * remote delivery acknowledgement.
-     */
+    /** Queue a logical packet for each reachable peer using one admitted link.
+     * Queued confirms local admission only, not remote delivery. */
     fun sendBroadcastPacket(data: ByteArray): SendResult
 
     fun isWifiDirectSupported(): Boolean
@@ -31,15 +27,10 @@ interface RadioController {
     fun setWifiTxPower(dbm: Int)
     fun onDestroy()
 
-    /** Resolve a mesh NodeId (16-char hex string) to a currently-known BLE
-     * MAC address, if we've seen an advertisement from that peer. Returns
-     * null if the peer hasn't been discovered yet. */
+    /** Resolve a mesh NodeId to a known BLE address; this is only a link hint. */
     fun getMacForNodeId(nodeIdHex: String): String?
 
-    /**
-     * Queue a packet addressed to a specific mesh NodeId. A [SendResult.Queued]
-     * response means the local radio controller accepted the work. It does not
-     * promise a successful GATT write or remote receipt.
-     */
+    /** Admit a packet for the logical next-hop NodeId, independently of radio.
+     * Never treat local admission as remote delivery or custody. */
     fun sendToNodeId(nodeIdHex: String, data: ByteArray): SendResult
 }
