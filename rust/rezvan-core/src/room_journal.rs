@@ -29,7 +29,7 @@ impl RoomEvent {
         DecryptedMessage::deserialize(&self.message).is_some_and(|msg| {
             msg.sender_id == self.peer
                 && msg.protocol_message_id == Some(self.id)
-                && msg.message_type == 0
+                && (msg.message_type == 0 || msg.message_type == 3 && crate::emergency::journal_id(msg.sender_id, msg.conversation_id) == self.id)
                 && msg.timestamp > 0
                 && !msg.content.is_empty()
                 && msg.content.len() <= MAX_BODY

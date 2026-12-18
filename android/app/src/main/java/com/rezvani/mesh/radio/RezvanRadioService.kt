@@ -525,7 +525,7 @@ class RezvanRadioService : Service() {
                     val receipt = connection.commitJournaledDirect(msg)
                     confirmRoomEvent(ptr, false, msg.senderId, id, receipt != null)
                     if (receipt != null) {
-                        sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
+                        if (!receipt.emergency) sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
                     } else {
                         DiagLogger.ble("Reliable inbound event rejected by Room; no receipt sent")
                     }

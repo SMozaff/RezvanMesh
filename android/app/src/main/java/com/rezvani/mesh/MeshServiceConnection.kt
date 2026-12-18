@@ -154,7 +154,17 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
     suspend fun commitJournaledDirect(msg: DecryptedMessage): ReceiptAcknowledgementRequest? {
         val id = msg.protocolMessageId ?: return null
         val protocolId = ProtocolMessageId.fromBytes(id) ?: return null
-        if (msg.messageType.toInt() != 0 || msg.timestamp <= 0 || msg.senderId.size != 8) return null
+        if (msg.timestamp <= 0 || msg.senderId.size != 8) return null
+        if (msg.messageType.toInt() == 3) {
+            if (msg.conversationId.size != 16) return null
+            val sender = msg.senderId.joinToString("") { "%02x".format(it) }
+            val body = String(msg.content, Charsets.UTF_8)
+            if (!body.toByteArray(Charsets.UTF_8).contentEquals(msg.content)) return null
+            messageRepo.insertReceivedMessage(UUID.nameUUIDFromBytes(msg.senderId + msg.conversationId).toString(), sender, sender, msg.timestamp, 3, body)
+            remember(msg)
+            return ReceiptAcknowledgementRequest(msg.senderId.copyOf(), msg.conversationId.copyOf(), emergency = true)
+        }
+        if (msg.messageType.toInt() != 0) return null
         val sender = msg.senderId.joinToString("") { "%02x".format(it) }
         val body = String(msg.content, Charsets.UTF_8)
         if (!body.toByteArray(Charsets.UTF_8).contentEquals(msg.content)) return null

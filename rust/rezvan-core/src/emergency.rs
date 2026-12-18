@@ -18,6 +18,16 @@ pub struct Seen {
     pub accepted: u64,
     #[serde(default)]
     pub confirmations: Vec<NodeId>,
+    #[serde(default)]
+    pub relayed_confirmations: Vec<NodeId>,
+    #[serde(default)]
+    pub observed_relay: bool,
+    #[serde(default)]
+    pub receipt_due: bool,
+    #[serde(default)]
+    pub receipt_attempts: u8,
+    #[serde(default)]
+    pub receipt_forward_attempts: u16,
 }
 
 pub struct Alert<'a> {
@@ -89,6 +99,11 @@ pub fn admit(seen: &mut Vec<Seen>, sender: NodeId, alert: &Alert<'_>, now: u64) 
         expires: alert.expires,
         accepted: now,
         confirmations: Vec::new(),
+        relayed_confirmations: Vec::new(),
+        observed_relay: false,
+        receipt_due: false,
+        receipt_attempts: 0,
+        receipt_forward_attempts: 0,
     });
     true
 }
@@ -109,4 +124,9 @@ mod tests {
         let third = encode([3; 16], 104, b"alert").unwrap();
         assert!(!admit(&mut seen, [1; 8], &parse(&third, 104).unwrap(), 104));
     }
+}
+
+/// Separate emergency Room journal IDs from the wire alert ID.
+pub fn journal_id(sender: NodeId, id: [u8; 16]) -> [u8; 16] {
+    rezvan_crypto::sha256_parts(&[b"rezvanmesh/emergency-room/v1", &sender, &id])[..16].try_into().unwrap()
 }

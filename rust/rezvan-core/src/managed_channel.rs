@@ -7,6 +7,8 @@ pub const MAX_CHANNELS: usize = 128;
 pub const MAX_MEMBERS: usize = 32;
 pub const LEASE_SECS: u64 = 24 * 60 * 60;
 pub const ADVERT: u8 = 0x0C;
+pub const SYNC: u8 = 0x0E;
+pub const SYNC_ACK: u8 = 0x0F;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metadata {
@@ -36,6 +38,12 @@ pub struct Channel {
     pub key: Option<[u8; 32]>,
     pub expires: u64,
     pub left: bool,
+    #[serde(default)]
+    pub retired: bool,
+    #[serde(default)]
+    pub acknowledged: Vec<NodeId>,
+    #[serde(default)]
+    pub previous_owner: Option<NodeId>,
 }
 
 impl Channel {
@@ -48,6 +56,8 @@ impl Channel {
                 .iter()
                 .enumerate()
                 .all(|(i, member)| !self.members[..i].contains(member))
+            && self.acknowledged.len() <= MAX_MEMBERS
+            && (!self.retired || self.key.is_none() && self.left)
             && (self.key.is_none() || self.epoch > 0 && self.members.contains(&self.meta.owner))
     }
 
@@ -61,4 +71,10 @@ pub struct Create {
     pub name: String,
     pub description: String,
     pub private: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Transition {
+    pub snapshot: Channel,
+    pub pending: Vec<NodeId>,
 }
