@@ -171,7 +171,9 @@ fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
     let mut line = Line::new();
     line.discover();
 
-    let original = line.engines[0].build_signed_packet(0x03, 2, &[0; 8], b"signed");
+    let now = crate::relay_queue::now_secs();
+    let payload = crate::emergency::encode([1; 16], now, b"signed").unwrap();
+    let original = line.engines[0].build_signed_packet(0x03, 2, &[0; 8], &payload);
     let (message, actions) = line.engines[1].process_incoming(&original, -60, 1);
     assert!(message.is_some());
     let Action::SendBlePacket {
@@ -196,7 +198,8 @@ fn phase02_signed_forwarding_rejects_tampering_and_respects_budget() {
         .iter()
         .any(|a| matches!(a, Action::SendBlePacket { .. })));
 
-    let limited = line.engines[0].build_signed_packet(0x03, 1, &[0; 8], b"local");
+    let payload = crate::emergency::encode([2; 16], now, b"local").unwrap();
+    let limited = line.engines[0].build_signed_packet(0x03, 1, &[0; 8], &payload);
     let (message, actions) = line.engines[1].process_incoming(&limited, -60, 4);
     assert!(message.is_some());
     assert!(!actions
