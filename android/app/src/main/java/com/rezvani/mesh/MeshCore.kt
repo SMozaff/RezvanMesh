@@ -77,6 +77,7 @@ object MeshCore {
     @JvmStatic external fun nativeIdentityNodeId(seed: ByteArray): ByteArray?
     @JvmStatic external fun nativeGetRoutingSnapshot(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeRegisterPeerKeys(corePtr: Long, peerId: ByteArray, bundle: ByteArray): Boolean
+    @JvmStatic external fun nativeManagedChannelControl(corePtr: Long, op: Int, data: ByteArray): ByteArray?
     @JvmStatic external fun nativeCreateChannelKey(corePtr: Long, channelId: Int): ByteArray?
     @JvmStatic external fun nativeSetChannelKey(corePtr: Long, channelId: Int, key: ByteArray): Boolean
     @JvmStatic external fun nativeSendChannelMessage(corePtr: Long, channelId: Int, message: ByteArray): ByteArray?
