@@ -1587,6 +1587,37 @@ impl MeshEngine {
     /// The canonical Node ID for this engine: SHA-256(Ed25519 public key)[0:8].
     /// Kotlin calls `nativeGetNodeId` rather than independently recomputing it
     /// (see security audit finding #8).
+    // The fixed transcript is role || client_nonce || server_nonce. The domain
+    // separator prevents a link proof from being reused as a mesh packet.
+    pub fn wifi_link_proof(&self, transcript: &[u8; 65]) -> Vec<u8> {
+        let identity = self.sessions.identity();
+        let mut signed = b"RezvanMesh/WifiLink/v1\0".to_vec();
+        signed.extend_from_slice(transcript);
+        let mut proof = identity.public_ed25519.to_vec();
+        proof.extend_from_slice(&self.crypto.sign(&identity, &signed));
+        proof
+    }
+
+    pub fn verify_wifi_link(&self, transcript: &[u8; 65], proof: &[u8; 96]) -> Option<NodeId> {
+        if transcript[0] > 1 {
+            return None;
+        }
+        let public: [u8; 32] = proof[..32].try_into().ok()?;
+        let signature: [u8; 64] = proof[32..].try_into().ok()?;
+        let peer = rezvan_common::compute_node_id(&public);
+        if peer == self.node_id
+            || peer == [0; 8]
+            || !self.sessions.link_peer_allowed(&peer, &public)
+        {
+            return None;
+        }
+        let mut signed = b"RezvanMesh/WifiLink/v1\0".to_vec();
+        signed.extend_from_slice(transcript);
+        self.crypto
+            .verify(&public, &signed, &signature)
+            .then_some(peer)
+    }
+
     pub fn node_id(&self) -> NodeId {
         self.node_id
     }
@@ -2885,5 +2916,33 @@ mod phase03_ingress_tests {
             let (message, _) = engine.process_incoming(&packet, -60, 0);
             assert!(message.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod wifi_link_tests {
+    use super::*;
+    use rezvan_crypto::SodiumCryptoProvider;
+
+    #[test]
+    fn wifi_proof_binds_nonce_role_and_identity() {
+        let alice = MeshEngine::new(&[1; 32], Box::new(SodiumCryptoProvider));
+        let mut bob = MeshEngine::new(&[2; 32], Box::new(SodiumCryptoProvider));
+        let mut transcript = [7; 65];
+        transcript[0] = 0;
+        let proof: [u8; 96] = alice.wifi_link_proof(&transcript).try_into().unwrap();
+        assert_eq!(
+            bob.verify_wifi_link(&transcript, &proof),
+            Some(alice.node_id())
+        );
+        assert_eq!(alice.verify_wifi_link(&transcript, &proof), None);
+        transcript[0] = 1;
+        assert_eq!(bob.verify_wifi_link(&transcript, &proof), None);
+        transcript[0] = 0;
+        transcript[64] ^= 1;
+        assert_eq!(bob.verify_wifi_link(&transcript, &proof), None);
+        transcript[64] ^= 1;
+        bob.revoke_peer(&alice.node_id());
+        assert_eq!(bob.verify_wifi_link(&transcript, &proof), None);
     }
 }
