@@ -1,0 +1,44 @@
+# Phase 06 — Channels and emergency communications
+
+## Managed channels
+
+New channels use native, encrypted-persisted owner authority, random positive
+32-bit local channel handles, a bounded roster (32 members), and monotonically
+increasing key epochs. Private metadata is not advertised. Public metadata is
+signed and periodically flooded with a four-hop budget; public does **not** mean
+unauthenticated posting. Both require explicit owner approval. An owner enters
+the recipient's independently compared Node ID and issues an outer-signed,
+pairwise Olm-encrypted grant token; the recipient enters the independently
+compared owner Node ID and imports it. No group key is shown or copied in plaintext.
+The grant carries the roster, metadata, epoch, lease and group key. Adding,
+revoking or rotating changes the epoch and generates a new key. Current
+members must individually receive refreshed grants; revoked members are absent
+from the new roster. Local leave keeps an epoch tombstone. A new epoch is
+required for rejoin. Membership is persisted in native encrypted state; Room
+continues to store chat history. Legacy bearer-key channels remain on disk but
+are not exposed in the managed channel UI. No automatic legacy migration.
+The 24-hour lease bounds honest stale partition use; partitioned revoked peers
+may still read old-epoch traffic until recipients update or the lease expires.
+Revocation cannot erase previously received keys/messages. No group key forward
+secrecy against compromise of a current member or owner is promised.
+Manual token distribution is a recovery path, not automatic reliable in-band
+membership synchronization. Full fingerprint verification, automatic durable
+grant delivery, collision-resistant channel identifiers, owner transfer,
+retirement/tombstone capacity and independent review remain open.
+
+## Emergency
+
+Public signed RZE1 envelope contains random stable ID, creation/expiry and
+bounded UTF-8 body. Eight-hop budget, 120-second expiry, 30-second future-clock
+tolerance, two admissions per origin/minute and 32 global/minute; bounded
+persistent replay evidence. Reject malformed, expired or over-quota alerts
+before relaying. No implicit ciphertext-to-plaintext downgrade. Existing mesh
+signatures authenticate immediate and original senders; not an emergency
+authority credential. BLE/Wi-Fi local queues reserve bounded emergency capacity
+and prioritize alerts behind the in-flight head without interrupting it.
+Local admission, propagation and recipient confirmation are distinct: UI
+reports only local queue acceptance, not observed propagation or receipt.
+No end-to-end emergency receipt protocol, no guaranteed delivery, no durable
+broadcast outbox. Device clock integrity and physical tests remain required.
+
+Phase 06 is an implementation increment, not a release qualification result.
