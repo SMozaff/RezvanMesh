@@ -556,10 +556,7 @@ impl SessionManager {
             || rezvan_common::compute_node_id(&key) != peer
             || self.revoked_peers.contains(&peer)
             || self.changed_peers.contains(&peer)
-            || self
-                .contact_pins
-                .get(&peer)
-                .is_some_and(|old| old != &key)
+            || self.contact_pins.get(&peer).is_some_and(|old| old != &key)
             || self
                 .peer_keys
                 .get(&peer)
