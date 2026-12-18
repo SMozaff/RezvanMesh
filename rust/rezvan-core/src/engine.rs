@@ -246,14 +246,18 @@ impl MeshEngine {
         if self.room_events.len() >= room_journal::MAX_NORMAL_EVENTS
             && header.as_ref().is_some_and(|h| {
                 let kind = if h.packet_type == 0x09 {
-                    raw_packet.get(MeshPacketHeader::SIZE..)
+                    raw_packet
+                        .get(MeshPacketHeader::SIZE..)
                         .and_then(MeshPacketHeader::deserialize)
                         .map(|inner| inner.packet_type)
                 } else {
                     Some(h.packet_type)
                 };
                 h.destination == self.node_id
-                    && matches!(kind, Some(0x02 | PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK))
+                    && matches!(
+                        kind,
+                        Some(0x02 | PACKET_TYPE_SIGNED_DIRECT | PACKET_TYPE_MESSAGE_ACK)
+                    )
             })
         {
             return Vec::new();
@@ -2138,7 +2142,8 @@ impl MeshEngine {
             .channel_transitions
             .into_iter()
             .filter(|job| {
-                job.snapshot.valid() && job.pending_at(now)
+                job.snapshot.valid()
+                    && job.pending_at(now)
                     && job.pending.len() <= crate::managed_channel::MAX_MEMBERS
             })
             .take(crate::managed_channel::MAX_CHANNELS)
@@ -2682,11 +2687,14 @@ impl MeshEngine {
                     && job.snapshot.meta.owner == self.node_id
                     && job.snapshot.epoch < epoch
                     && self.managed_channels.iter().any(|channel| {
-                        channel.meta.id == id && channel.meta.owner == self.node_id
-                            && channel.epoch == epoch && channel.members.contains(&sender)
+                        channel.meta.id == id
+                            && channel.meta.owner == self.node_id
+                            && channel.epoch == epoch
+                            && channel.members.contains(&sender)
                     });
                 if job.snapshot.meta.id == id
-                    && (job.snapshot.epoch == epoch || superseded_revocation) {
+                    && (job.snapshot.epoch == epoch || superseded_revocation)
+                {
                     job.pending.retain(|peer| *peer != sender);
                 }
             }
