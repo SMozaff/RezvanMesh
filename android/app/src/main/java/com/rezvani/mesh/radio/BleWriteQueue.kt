@@ -12,6 +12,10 @@ internal class BoundedPacketQueue(private val maxPackets: Int, private val maxBy
     private val urgent = ArrayDeque<ByteArray>()
     private var active: ByteArray? = null
     private var burst = 0
+    var completedPackets = 0L
+        private set
+    var completedBytes = 0L
+        private set
     var bytes = 0
         private set
     val size: Int get() = regular.size + urgent.size + if (active == null) 0 else 1
@@ -39,6 +43,8 @@ internal class BoundedPacketQueue(private val maxPackets: Int, private val maxBy
 
     fun poll(): ByteArray? = peek()?.also {
         bytes -= it.size
+        completedPackets++
+        completedBytes += it.size
         burst = if (isEmergencyPacket(it)) (burst + 1).coerceAtMost(2) else 0
         active = null
     }
@@ -59,6 +65,8 @@ internal class BleWriteQueue(
     private val queue = BoundedPacketQueue(maxPackets, maxBytes)
     val bytes: Int get() = queue.bytes
     val size: Int get() = queue.size
+    val completedPackets: Long get() = queue.completedPackets
+    val completedBytes: Long get() = queue.completedBytes
     fun offer(packet: ByteArray, mtu: Int): Boolean =
         BleFragmenter.canFragment(packet.size, mtu) && queue.offer(packet)
     fun peek(): ByteArray? = queue.peek()

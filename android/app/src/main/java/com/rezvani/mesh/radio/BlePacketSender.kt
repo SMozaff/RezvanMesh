@@ -19,6 +19,8 @@ class BlePacketSender(
 ) {
     private val lock = Object()
     private val queue = BleWriteQueue()
+    private val backpressure = LinkBackpressure()
+    private var rate: Long? = null
     private var nextMessageId = 0
     private var closed = false
     private var draining = false
@@ -34,6 +36,12 @@ class BlePacketSender(
     }
 
     internal fun queuedBytes(): Int = synchronized(lock) { queue.bytes }
+    internal fun load(): QueueLoad = synchronized(lock) {
+        QueueLoad(queue.bytes, queue.size, BLE_MAX_QUEUE_BYTES, BLE_MAX_QUEUE_PACKETS, rate,
+            queue.completedPackets, queue.completedBytes)
+    }
+    internal fun pressure(power: Int, memory: MemoryPressure): LinkPressure =
+        backpressure.update(LinkKind.BLE, load(), power, memory)
 
     fun setCharacteristic(characteristic: BluetoothGattCharacteristic?) {
         synchronized(lock) {
@@ -93,6 +101,7 @@ class BlePacketSender(
                 val packet = synchronized(lock) {
                     if (closed || writeCharacteristic == null) null else queue.peek()
                 } ?: return
+                val start = SystemClock.elapsedRealtime()
                 val writes = if (packet.size <= BleFragmenter.maxWriteBytes(negotiatedMtu)) {
                     listOf(packet)
                 } else {
@@ -109,6 +118,8 @@ class BlePacketSender(
                 synchronized(lock) {
                     if (closed) return
                     queue.poll()
+                    val sample = packet.size.toLong() * 1000 / (SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
+                    rate = rate?.let { (it * 3 + sample) / 4 } ?: sample
                 }
             }
         } catch (e: Exception) {

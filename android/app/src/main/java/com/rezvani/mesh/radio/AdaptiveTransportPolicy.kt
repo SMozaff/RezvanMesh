@@ -12,7 +12,8 @@ internal data class LinkCapacity(
     val queuedBytes: Int,
     val rssi: Int? = null,
     val bytesPerSecond: Long? = null,
-    val maxQueuedBytes: Int = Int.MAX_VALUE
+    val maxQueuedBytes: Int = Int.MAX_VALUE,
+    val pressure: LinkPressure = LinkPressure.OPEN
 )
 
 internal object AdaptiveTransportPolicy {
@@ -30,6 +31,11 @@ internal object AdaptiveTransportPolicy {
                 ((size.toLong() + link.queuedBytes) * 1000 / it).coerceAtMost(60_000)
             } ?: if (link.kind == LinkKind.WIFI) 80L + size / 128L else 20L + size / 8L
             val weakBle = if (link.kind == LinkKind.BLE && (link.rssi ?: -65) < -80) 300L else 0L
-            powerCost + congestion + transfer + weakBle
+            val queueCost = when (link.pressure) {
+                LinkPressure.OPEN -> 0L
+                LinkPressure.BUSY -> 1000L
+                LinkPressure.SATURATED -> 60_000L
+            }
+            powerCost + congestion + transfer + weakBle + queueCost
         }.map { it.kind }
 }

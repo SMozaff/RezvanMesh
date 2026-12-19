@@ -40,6 +40,7 @@ object DiagLogger {
     val entries: StateFlow<List<DiagEntry>> = _entries.asStateFlow()
 
     // Background writer
+    private var ringLimit = 2000
     private val droppedWrites = java.util.concurrent.atomic.AtomicLong()
     private val writeChannel = Channel<DiagEntry>(capacity = 1024)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -84,7 +85,7 @@ object DiagLogger {
             System.currentTimeMillis(), sessionId, tag.take(32), level,
             DiagnosticRedactor.redact(msg)
         )
-        synchronized(this) { _entries.value = (_entries.value + entry).takeLast(2000) }
+        synchronized(this) { _entries.value = (_entries.value + entry).takeLast(ringLimit) }
         if (writeChannel.trySend(entry).isFailure) droppedWrites.incrementAndGet()
     }
 
@@ -119,6 +120,12 @@ object DiagLogger {
 
     fun err(tag: String, msg: String, t: Throwable? = null) {
         appContext?.let { err(it, tag, msg, t) }
+    }
+
+    @Synchronized
+    internal fun setRingLimit(limit: Int) {
+        ringLimit = limit.coerceIn(100, 2000)
+        _entries.value = _entries.value.takeLast(ringLimit)
     }
 
     fun snapshotCounters(): Map<String, Long> {

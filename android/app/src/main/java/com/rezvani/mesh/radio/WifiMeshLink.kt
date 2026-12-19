@@ -21,6 +21,7 @@ internal class WifiMeshLink(
     private val onClosed: (WifiMeshLink) -> Unit
 ) {
     private val lock = Object()
+    private val backpressure = LinkBackpressure()
     private val queue = BoundedPacketQueue(MAX_PACKETS, MAX_BYTES)
     @Volatile private var closed = false
     @Volatile var nodeHex: String? = null
@@ -31,6 +32,12 @@ internal class WifiMeshLink(
     val isReady: Boolean get() = !closed && nodeHex != null
     val queuedBytes: Int get() = synchronized(lock) { queue.bytes }
     val throughput: Long? get() = rate
+    fun load(): QueueLoad = synchronized(lock) {
+        QueueLoad(queue.bytes, queue.size, MAX_BYTES, MAX_PACKETS, rate,
+            queue.completedPackets, queue.completedBytes)
+    }
+    fun pressure(power: Int, memory: MemoryPressure): LinkPressure =
+        backpressure.update(LinkKind.WIFI, load(), power, memory)
 
     fun start() {
         Thread({ readLoop() }, "Rezvan-Wifi-read").apply { isDaemon = true; start() }

@@ -371,6 +371,36 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDrainRelayQueueAdaptive(
 }
 
 #[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDrainRelayQueueWithBackpressure(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    regular_allowed: jboolean,
+    blocked_hops: JByteArray,
+) -> jbyteArray {
+    let bytes = match jbytearray_to_vec(&mut env, &blocked_hops) {
+        Ok(bytes) if bytes.len() <= 2048 && bytes.len().is_multiple_of(8) => bytes,
+        _ => return std::ptr::null_mut(),
+    };
+    let (blocked, _) = bytes.as_chunks::<8>();
+    let Some(actions) = with_engine(core_ptr, |engine| {
+        let mut actions = engine.drain_emergency_receipts();
+        if regular_allowed != 0 {
+            actions.extend(engine.drain_relay_queue_excluding(blocked));
+            actions.extend(engine.drain_channel_sync_excluding(blocked));
+        }
+        actions
+    }) else {
+        return std::ptr::null_mut();
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_to_jbytearray(&mut env, &action::serialize_actions(&actions))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativePeekRoomEvent(
     mut env: JNIEnv,
     _class: JClass,

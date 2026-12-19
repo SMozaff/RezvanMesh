@@ -242,6 +242,11 @@ class MessageRepository(context: Context, passphrase: ByteArray) {
     suspend fun dueDirect(owner: String, now: Long, limit: Int): List<MessageEntity> =
         messageDao.dueDirect(owner, now, limit)
 
+    suspend fun pendingDirectCount(owner: String): Int = messageDao.pendingCount(owner)
+
+    suspend fun deferDirect(message: MessageEntity, owner: String, now: Long, nextDue: Long): Boolean =
+        messageDao.deferDirect(message.id, owner, message.deliveryAttempts, now, nextDue) == 1
+
     suspend fun claimDirect(message: MessageEntity, owner: String, now: Long, dueAt: Long): Int? {
         val next = (message.deliveryAttempts + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         return if (messageDao.claimDirect(message.id, owner, message.deliveryAttempts, next, now, dueAt) == 1) next else null

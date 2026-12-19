@@ -61,7 +61,9 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     @Volatile private var bleTrafficAllowed = false
     @Volatile private var wifiTrafficAllowed = false
     @Volatile private var powerState = MeshPowerPolicy.DEAD
-    private var thermalStatus = 0
+    @Volatile private var thermalStatus = 0
+    @Volatile private var memoryPressure = MemoryPressure.NORMAL
+    private val targetDeferred = AtomicLong()
     @Volatile private var wifiAccessEpoch = 0L
     private var wifiRefreshSerial = 0L
     private var wifiRefreshStarted = 0L
@@ -210,14 +212,48 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     fun isCurrentlyAdvertising(): Boolean = isAdvertising.get()
     fun isCurrentlyScanning(): Boolean = isScanning.get()
 
+    private fun linkPressures(): List<LinkPressure> =
+        (if (bleAllowedNow()) bleSenderMap.values.map { it.pressure(powerState, memoryPressure) } else emptyList()) +
+            (if (wifiAllowedNow()) wifiLinks.values.filter { it.isReady }.map { it.pressure(powerState, memoryPressure) } else emptyList())
+
     internal fun deliveryBatchLimit(): Int {
-        val occupancy = bleSenderMap.values.map { it.queuedBytes().toLong() * 100 / BLE_MAX_QUEUE_BYTES } +
-            wifiLinks.values.filter { it.isReady }.map { it.queuedBytes.toLong() * 100 / WifiMeshLink.MAX_BYTES }
-        return when {
-            occupancy.isEmpty() -> 2 // permit reconnect attempts
-            occupancy.all { it >= 75 } -> 0
-            occupancy.any { it >= 50 } -> 2
+        if (powerState == MeshPowerPolicy.DEAD || thermalStatus >= 3) return 0
+        val pressures = linkPressures()
+        if (pressures.isNotEmpty() && pressures.all { it == LinkPressure.SATURATED }) return 0
+        val cap = when {
+            memoryPressure == MemoryPressure.CRITICAL || powerState >= MeshPowerPolicy.MINIMAL -> 1
+            memoryPressure == MemoryPressure.CONSTRAINED || powerState >= MeshPowerPolicy.SAVER -> 2
             else -> 8
+        }
+        return minOf(cap, if (pressures.isEmpty() || pressures.any { it != LinkPressure.OPEN }) 2 else 8)
+    }
+
+    /** Only defer for actual ready, saturated target links; an unknown route or
+     * an unavailable peer follows the ordinary durable reconnect/backoff path. */
+    internal fun isTargetCongested(nodeIdHex: String): Boolean = targetCongested(nodeIdHex).also {
+        if (it) targetDeferred.incrementAndGet()
+    }
+
+    private fun targetCongested(nodeIdHex: String): Boolean {
+        val wifi = if (wifiAllowedNow()) wifiLinks[nodeIdHex]?.takeIf { it.isReady } else null
+        val mac = if (bleAllowedNow()) nodeIdToMac[nodeIdHex] else null
+        val ble = mac?.let { bleSenderMap[it] }
+        if (mac != null && ble == null) return false
+        val candidates = listOfNotNull(
+            wifi?.pressure(powerState, memoryPressure),
+            ble?.pressure(powerState, memoryPressure)
+        )
+        return candidates.isNotEmpty() && candidates.all { it == LinkPressure.SATURATED }
+    }
+
+    internal fun congestedNextHops(): ByteArray {
+        val peers = (wifiLinks.keys + nodeIdToMac.entries
+            .filter { bleSenderMap.containsKey(it.value) }.map { it.key }).asSequence()
+            .filter { it.length == 16 && targetCongested(it) }.take(256).toList()
+        return ByteArray(peers.size * 8) { index ->
+            val hex = peers[index / 8]
+            val offset = (index % 8) * 2
+            hex.substring(offset, offset + 2).toInt(16).toByte()
         }
     }
 
@@ -230,6 +266,16 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         "ble_pending_bytes" to synchronized(bleLinkLock) { pendingPacketsByMac.values.sumOf { it.bytes.toLong() } },
         "wifi_queued_bytes" to wifiLinks.values.sumOf { it.queuedBytes.toLong() },
         "delivery_batch_limit" to deliveryBatchLimit().toLong(),
+        "memory_pressure" to memoryPressure.ordinal.toLong(),
+        "target_congestion_deferrals" to targetDeferred.get(),
+        "ble_queued_packets" to bleSenderMap.values.sumOf { it.load().packets.toLong() },
+        "wifi_queued_packets" to wifiLinks.values.sumOf { it.load().packets.toLong() },
+        "ble_live_completed_packets" to bleSenderMap.values.sumOf { it.load().completedPackets },
+        "wifi_live_completed_packets" to wifiLinks.values.sumOf { it.load().completedPackets },
+        "ble_live_completed_bytes" to bleSenderMap.values.sumOf { it.load().completedBytes },
+        "wifi_live_completed_bytes" to wifiLinks.values.sumOf { it.load().completedBytes },
+        "ble_live_write_bps_max" to (bleSenderMap.values.mapNotNull { it.load().bytesPerSecond }.maxOrNull() ?: 0L),
+        "saturated_links" to linkPressures().count { it == LinkPressure.SATURATED }.toLong(),
         "wifi_ready" to wifiLinks.values.count { it.isReady }.toLong(),
         "wifi_handshake_ms_max" to (wifiLinks.values.mapNotNull { it.setupMillis }.maxOrNull() ?: 0L),
         "wifi_local_write_bps_max" to (wifiLinks.values.mapNotNull { it.throughput }.maxOrNull() ?: 0L),
@@ -297,15 +343,29 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     fun applyPowerPolicy(state: Int, thermal: Int = 0) {
         if (discoveryDestroyed) return
+        powerState = state
+        thermalStatus = thermal
         scanHandler.post {
             if (discoveryDestroyed) return@post
-            powerState = state
-            thermalStatus = thermal
-            scanTier = if (thermal >= 3) -1 else MeshPowerPolicy.scanTier(state)
+            refreshDiscoveryPolicy()
+        }
+    }
+
+    internal fun applyMemoryPressure(value: MemoryPressure) {
+        if (discoveryDestroyed) return
+        memoryPressure = value
+        scanHandler.post { if (!discoveryDestroyed) refreshDiscoveryPolicy() }
+    }
+
+    private fun refreshDiscoveryPolicy() {
+            val state = powerState
+            val thermal = thermalStatus
+            val tier = if (thermal >= 3) -1 else MeshPowerPolicy.scanTier(state)
+            scanTier = if (memoryPressure == MemoryPressure.NORMAL) tier else minOf(tier, 0)
             advertiseTier = if (thermal >= 3) -1 else MeshPowerPolicy.advertiseTier(state)
             scanRequested = true
             val wasWifiAllowed = allowWifiDiscovery
-            allowWifiDiscovery = thermal < 3 && MeshPowerPolicy.wifiDiscovery(state)
+            allowWifiDiscovery = thermal < 3 && MeshPowerPolicy.wifiDiscovery(state) && memoryPressure == MemoryPressure.NORMAL
             reconcileTransportAccess()
             if (!allowWifiDiscovery && wasWifiAllowed) {
                 // Stop discovering new groups; leave authenticated active links intact.
@@ -316,14 +376,15 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             if (advertiseTier < 0) pendingAdvertiseData = null
             reconcileScan()
             reconcileAdvertising()
-        }
     }
 
     private fun bleAllowedNow(): Boolean = bleTrafficAllowed && !discoveryDestroyed &&
+        powerState != MeshPowerPolicy.DEAD && thermalStatus < 3 &&
         hasScanPermission() && hasAdvertisePermission() && hasConnectPermission() &&
         runCatching { bluetoothAdapter?.isEnabled == true }.getOrDefault(false)
 
     private fun wifiAllowedNow(): Boolean = wifiTrafficAllowed && !wifiDestroyed.get() &&
+        powerState < MeshPowerPolicy.HIBERNATION && thermalStatus < 3 &&
         hasWifiDirectPermission() && runCatching {
             context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled == true
         }.getOrDefault(false)
@@ -743,7 +804,11 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     override fun connectToPeer(peerMacAddress: String): Boolean = synchronized(bleLinkLock) {
         if (bleDestroyed || !bleAllowedNow()) return@synchronized false
         if (bleGattMap.containsKey(peerMacAddress)) return@synchronized true
-        if (bleGattMap.size >= MAX_BLE_CLIENT_LINKS) return@synchronized false
+        if (bleGattMap.size >= when (memoryPressure) {
+            MemoryPressure.NORMAL -> MAX_BLE_CLIENT_LINKS
+            MemoryPressure.CONSTRAINED -> 8
+            MemoryPressure.CRITICAL -> 2
+        }) return@synchronized false
         val now = android.os.SystemClock.elapsedRealtime()
         val previous = bleConnectAttempts[peerMacAddress]
         if (previous != null && now - previous < 15_000L) return@synchronized false
@@ -801,13 +866,17 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             val own = ownNodeId
             // A Wi-Fi link admits only packets attributable to this immediate hop.
             if (wifi != null && own != null && data.size >= 34 && data.copyOfRange(3, 11).contentEquals(own)) add(LinkCapacity(LinkKind.WIFI, wifi.isReady,
-                WifiMeshLink.MAX_PACKET, wifi.queuedBytes, bytesPerSecond = wifi.throughput, maxQueuedBytes = WifiMeshLink.MAX_BYTES))
+                WifiMeshLink.MAX_PACKET, wifi.queuedBytes, bytesPerSecond = wifi.throughput, maxQueuedBytes = WifiMeshLink.MAX_BYTES,
+                pressure = wifi.pressure(powerState, memoryPressure)))
             if (mac != null && ble != null) add(LinkCapacity(LinkKind.BLE, true,
                 BleFragmenter.maxPacketBytes(negotiatedMtuByMac[mac] ?: 23),
-                ble.queuedBytes(), cachedRssiMap[mac], maxQueuedBytes = BLE_MAX_QUEUE_BYTES))
+                ble.queuedBytes(), cachedRssiMap[mac], bytesPerSecond = ble.load().bytesPerSecond, maxQueuedBytes = BLE_MAX_QUEUE_BYTES,
+                pressure = ble.pressure(powerState, memoryPressure)))
         }
-        for (link in AdaptiveTransportPolicy.order(data.size, transportBattery, transportCharging, candidates,
-            urgent = isEmergencyPacket(data), powerSaver = powerState >= MeshPowerPolicy.SAVER)) {
+        val urgent = isEmergencyPacket(data)
+        val eligible = candidates.filter { urgent || memoryPressure == MemoryPressure.NORMAL || it.pressure != LinkPressure.SATURATED }
+        for (link in AdaptiveTransportPolicy.order(data.size, transportBattery, transportCharging, eligible,
+            urgent = urgent, powerSaver = powerState >= MeshPowerPolicy.SAVER)) {
             val accepted = when (link) {
                 LinkKind.WIFI -> wifi?.offer(data) == true
                 LinkKind.BLE -> ble?.send(data) == true
@@ -847,6 +916,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             return@synchronized SendResult.Failed("Could not open a radio connection to the peer")
         }
         val pending = pendingPacketsByMac.getOrPut(mac) { BleWriteQueue() }
+        if (!isEmergencyPacket(data) && memoryPressure != MemoryPressure.NORMAL &&
+            (pending.size >= 16 || pending.bytes >= 64 * 1024)) return@synchronized SendResult.Failed("Pending radio queue under memory pressure")
         if (pending.offer(data, 23)) SendResult.Queued(peerCount = 1)
         else SendResult.Failed("Pending radio queue is full")
     }
@@ -1217,7 +1288,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                     while (!server.isClosed) {
                         val socket = try { server.accept() } catch (_: IOException) { break }
                         synchronized(wifiServerLock) {
-                            if (serverSocket !== server || wifiSockets.size >= MAX_WIFI_CLIENTS ||
+                            if (serverSocket !== server || wifiSockets.size >= (if (memoryPressure == MemoryPressure.NORMAL) MAX_WIFI_CLIENTS else 2) ||
                                 !wifiAllowedNow()) {
                                 runCatching { socket.close() }
                             } else {

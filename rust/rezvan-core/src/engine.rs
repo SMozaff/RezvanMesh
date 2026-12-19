@@ -1240,6 +1240,10 @@ impl MeshEngine {
     /// while one data slot is reserved when both classes have ready work.
     /// No route does not consume an attempt. No local send implies custody.
     pub fn drain_relay_queue(&mut self) -> Vec<Action> {
+        self.drain_relay_queue_excluding(&[])
+    }
+
+    pub fn drain_relay_queue_excluding(&mut self, blocked: &[NodeId]) -> Vec<Action> {
         if !crate::power::should_advertise(self.power_state) {
             return Vec::new();
         }
@@ -1274,6 +1278,7 @@ impl MeshEngine {
                     .map(|route| route.next_hop)
                     .filter(|hop| {
                         *hop != entry.previous_hop
+                            && !blocked.contains(hop)
                             && *hop != self.node_id
                             && *hop != header.originator
                             && self.sessions.peer_ed25519_identity(hop).is_some()
@@ -2667,6 +2672,10 @@ impl MeshEngine {
     /// Reconstruct durable desired-state work from persisted owner epochs.
     /// One reachable recipient per pump, rotating fairly over channels.
     pub fn drain_channel_sync(&mut self) -> Vec<Action> {
+        self.drain_channel_sync_excluding(&[])
+    }
+
+    pub fn drain_channel_sync_excluding(&mut self, blocked: &[NodeId]) -> Vec<Action> {
         use crate::managed_channel::{LEASE_SECS, SYNC};
         let now = relay_queue::now_secs();
         if !crate::power::should_advertise(self.power_state) {
@@ -2691,18 +2700,18 @@ impl MeshEngine {
         self.channel_transitions.retain(|job| job.pending_at(now));
         changed |= previous_jobs != self.channel_transitions.len();
         let mut candidates = Vec::new();
-        for channel in &self.managed_channels {
+        for (index, channel) in self.managed_channels.iter().enumerate() {
             if channel.meta.owner == self.node_id && (!channel.left || channel.retired) {
                 for peer in &channel.members {
                     if *peer != self.node_id && !channel.acknowledged.contains(peer) {
-                        candidates.push((channel.clone(), *peer));
+                        candidates.push((false, index, *peer));
                     }
                 }
             }
         }
-        for job in &self.channel_transitions {
+        for (index, job) in self.channel_transitions.iter().enumerate() {
             for peer in &job.pending {
-                candidates.push((job.snapshot.clone(), *peer));
+                candidates.push((true, index, *peer));
             }
         }
         let mut actions = Vec::new();
@@ -2719,15 +2728,24 @@ impl MeshEngine {
         for _ in 0..candidates.len() {
             let index = self.channel_sync_cursor % candidates.len();
             self.channel_sync_cursor = self.channel_sync_cursor.wrapping_add(1);
-            let (mut channel, peer) = candidates[index].clone();
+            let (transition, channel_index, peer) = candidates[index];
             let Some(key) = self.sessions.peer_ed25519_identity(&peer) else {
                 continue;
             };
             if !self.sessions.link_peer_allowed(&peer, &key)
-                || self.routing.get_best_route(&peer).is_none()
+                || self
+                    .routing
+                    .get_best_route(&peer)
+                    .is_none_or(|route| blocked.contains(&route.next_hop))
             {
                 continue;
             }
+            // Clone only the selected snapshot, not one full channel per member.
+            let mut channel = if transition {
+                self.channel_transitions[channel_index].snapshot.clone()
+            } else {
+                self.managed_channels[channel_index].clone()
+            };
             channel.acknowledged.clear();
             let Ok(plain) = serde_json::to_vec(&channel) else {
                 continue;
