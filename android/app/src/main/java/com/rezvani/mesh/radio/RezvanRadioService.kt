@@ -356,6 +356,7 @@ class RezvanRadioService : Service() {
                     applyPowerOverride()
                     radioController?.startWifiDirectDiscovery()
                     initialized = true
+                    MeshServiceConnection.onServiceConnected(this@RezvanRadioService)
                     updateRuntimeStatus()
                 }
             } finally {

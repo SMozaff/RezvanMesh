@@ -177,7 +177,6 @@ class MainActivity : ComponentActivity() {
             val binder = service as? RezvanRadioService.LocalBinder
             boundService = binder?.getService()
             if (boundService != null) {
-                MeshServiceConnection.onServiceConnected(boundService!!)
                 isServiceBound.value = true
                 reconnectAttempts = 0
                 reconnectJob?.cancel()
@@ -185,7 +184,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         override fun onServiceDisconnected(name: ComponentName?) {
-            MeshServiceConnection.onServiceDisconnected()
             boundService = null
             isServiceBound.value = false
             // Release the old connection before a bounded foreground retry.
@@ -195,7 +193,6 @@ class MainActivity : ComponentActivity() {
             scheduleRecovery()
         }
         override fun onBindingDied(name: ComponentName?) {
-            MeshServiceConnection.onServiceDisconnected()
             releaseRadioBinding()
             scheduleRecovery()
         }

@@ -48,14 +48,14 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
         private const val MAX_RECEIVED_MESSAGE_WINDOW = 64
 
         val nodeCount      = MutableStateFlow(0)
-        val signalStrength = MutableStateFlow("-68 dBm")
+        val signalStrength = MutableStateFlow("--")
         val batteryLevel   = MutableStateFlow(100)
         val isCharging     = MutableStateFlow(false)
         val isServiceConnected = MutableStateFlow(false)
         val activeServiceFlow = MutableStateFlow<RezvanRadioService?>(null)
         val ownNodeId = MutableStateFlow<ByteArray?>(null)
         val meshCorePtr = MutableStateFlow<Long?>(null)
-        var activeService: RezvanRadioService? = null
+        @Volatile var activeService: RezvanRadioService? = null
             private set
         private var activeConnection: MeshServiceConnection? = null
 
@@ -64,6 +64,8 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
             activeService?.setConnection(connection)
         }
 
+        /** Service-owned publication after secure engine readiness. The Activity
+         * binder is merely an observer of the same in-process instance. */
         fun onServiceConnected(service: RezvanRadioService) {
             activeService = service
             activeServiceFlow.value = service
@@ -194,23 +196,12 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
     }
 
     override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-        val binder = service as? RezvanRadioService.LocalBinder
-        activeService = binder?.getService()
-        activeService?.setConnection(this)
-        activeConnection = this
-        activeServiceFlow.value = activeService
-        isServiceConnected.value = activeService != null
+        if (service is RezvanRadioService.LocalBinder) registerConnection(this)
     }
 
-        override fun onServiceDisconnected(name: ComponentName?) {
-        activeService?.setConnection(null)
-        activeService = null
-        activeServiceFlow.value = null
-        isServiceConnected.value = false
-        ownNodeId.value = null
-        // See the companion overload for why the engine handle must be dropped
-        // here too: a process death never runs RezvanRadioService.onDestroy.
-        meshCorePtr.value = 0L
+    override fun onServiceDisconnected(name: ComponentName?) {
+        // Activity/binder loss is not proof that the started in-process
+        // service stopped. The service owns publication and destruction.
     }
 }
 
