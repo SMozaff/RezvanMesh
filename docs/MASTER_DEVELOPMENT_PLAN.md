@@ -525,7 +525,7 @@ Use distinct states: `NOT_STARTED`, `IMPLEMENTING`, `TESTING`, `GATE_REVIEW`, `P
 | 05 | 10% | NOT_STARTED | — |
 | 06 | 8% | NOT_STARTED | — |
 | 07 | 7% | PASS | [Phase 07 closure: software CI passed; physical qualification deferred by owner](phases/PHASE_07_CLOSURE.md) |
-| 08 | 5% | NOT_STARTED | — |
+| 08 | 5% | IMPLEMENTING | [Phase 08 implementation and remaining work](phases/PHASE_08_IMPLEMENTATION.md) |
 | 09 | 5% | NOT_STARTED | — |
 | 10 | 9% | NOT_STARTED | — |
 | 11 | 4% | NOT_STARTED | — |

@@ -81,6 +81,8 @@ class RezvanRadioService : Service() {
         const val CHANNEL_ID = "rezvan_mesh"
         const val NOTIFICATION_ID = 1001
         const val ACTION_STOP = "com.rezvani.mesh.STOP_SERVICE"
+        const val SERVICE_PREFS = "rezvan_service"
+        const val KEY_USER_STOPPED = "user_stopped"
         private const val SEED_RETRY_DELAY_MS = 500L
         private const val SEED_MAX_RETRIES = 10
 
@@ -99,6 +101,16 @@ class RezvanRadioService : Service() {
     private lateinit var notificationManager: NotificationManager
     private lateinit var powerManager: PowerManager
     private var wakeLock: PowerManager.WakeLock? = null
+    private val powerLock = Any()
+    private var lastWakeAt = -MeshPowerPolicy.WAKE_COOLDOWN_MS
+    @Volatile private var currentPower = MeshPowerPolicy.DEAD
+    private var batteryPercent = 50
+    private var charging = false
+    private var emergencyUntil = 0L
+    private var lastAppliedPower: Int? = null
+    @Volatile private var lastThermal = -1
+    @Volatile private var initialized = false
+    private var notificationStatus: MeshRuntime.Status? = null
 
     @Volatile private var radioController: RadioControllerImpl? = null
     @Volatile private var enginePtr: Long = 0L
@@ -112,27 +124,77 @@ class RezvanRadioService : Service() {
     private val backgroundConnection by lazy { MeshServiceConnection(applicationContext) }
     private val deliveryRepo by lazy { MessageRepository(applicationContext, DbKeyProvider.getOrCreateKey(applicationContext)) }
     private var isDestroyed = AtomicBoolean(false)
+    @Volatile private var foregroundStarted = false
+
+    private fun userStopped(): Boolean = getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE)
+        .getBoolean(KEY_USER_STOPPED, false)
 
     override fun onCreate() {
         super.onCreate()
+        MeshRuntime.report(MeshRuntime.State.STARTING, "Initializing secure mesh")
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
-        acquireWakeLock()
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification())
+            foregroundStarted = true
+        } catch (failure: RuntimeException) {
+            DiagLogger.err("SERVICE", "Foreground start unavailable", failure)
+            failStart("Android refused foreground service start")
+            return
+        }
 
-        radioController = RadioControllerImpl(this)
+        if (userStopped()) {
+            MeshRuntime.report(MeshRuntime.State.STOPPED, "Stopped by user")
+            stopSelf()
+            return
+        }
+        val access = MeshRuntime.inspect(this)
+        if (!access.unlocked || !access.anyPermission) {
+            failStart("Unlock device and grant a supported transport permission")
+            return
+        }
+        try {
+            radioController = RadioControllerImpl(this)
+        } catch (failure: RuntimeException) {
+            DiagLogger.err("SERVICE", "Radio controller initialization unavailable", failure)
+            failStart("Radio initialization unavailable")
+            return
+        }
         DiagLogger.ble("Controllers built")
         val scanOk = checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val advOk = checkSelfPermission(android.Manifest.permission.BLUETOOTH_ADVERTISE) == android.content.pm.PackageManager.PERMISSION_GRANTED
         DiagLogger.ble("Permissions scan=$scanOk adv=$advOk sdk=${Build.VERSION.SDK_INT}")
-        radioController?.startBleScan(1000, 1000)
-        DiagLogger.ble("BLE scan requested")
+        // No scanning or advertising until secure engine initialization commits.
 
         loadIdentityAndInitEngine()
         startPeriodicTick()
         startDeliveryWorker()
         DiagLogger.ble("onCreate COMPLETE")
+    }
+
+    private fun failStart(reason: String) {
+        initialized = false
+        foregroundStarted = false
+        if (userStopped()) MeshRuntime.report(MeshRuntime.State.STOPPED, "Stopped by user")
+        else MeshRuntime.report(MeshRuntime.State.FAILED, reason)
+        stopSelf()
+    }
+
+    private fun updateRuntimeStatus() {
+        if (!initialized || isDestroyed.get()) return
+        val access = MeshRuntime.inspect(this)
+        val next = when {
+            !access.anyPermission -> MeshRuntime.Status(MeshRuntime.State.PAUSED, "Transport permissions unavailable")
+            currentPower == MeshPowerPolicy.DEAD || lastThermal >= 3 -> MeshRuntime.Status(MeshRuntime.State.PAUSED, "Critical power or thermal policy")
+            !access.anyRadio -> MeshRuntime.Status(MeshRuntime.State.PAUSED, "Bluetooth and Wi-Fi unavailable")
+            else -> MeshRuntime.Status(MeshRuntime.State.READY, "Secure engine ready; peer delivery not guaranteed")
+        }
+        MeshRuntime.report(next.state, next.detail)
+        if (notificationStatus != next) {
+            notificationStatus = next
+            runCatching { notificationManager.notify(NOTIFICATION_ID, buildNotification()) }
+        }
     }
 
     private fun createNotificationChannel() {
@@ -149,20 +211,37 @@ class RezvanRadioService : Service() {
     private fun buildNotification(): Notification {
         val stopIntent = Intent(this, RezvanRadioService::class.java).apply { action = ACTION_STOP }
         val stopPendingIntent = PendingIntent.getService(this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 1, Intent(this, com.rezvani.mesh.MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Rezvan Mesh active")
-            .setContentText("Scanning & advertising")
+            .setContentTitle("Rezvan Mesh")
+            .setContentText(MeshRuntime.status.value.detail)
+            .setContentIntent(open)
+            .setOnlyAlertOnce(true)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPendingIntent)
             .build()
     }
 
-    private fun acquireWakeLock() {
-        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RezvanMesh::Service").apply {
-            acquire(10 * 60 * 1000L)
-        }
-        DiagLogger.ble("WakeLock acquired")
+    /** A short, non-renewing lease only for actual delivery work; no idle hold. */
+    private fun acquireDeliveryWakeLock(): Unit = synchronized(powerLock) {
+        if (isDestroyed.get() || !MeshPowerPolicy.mayWakeForDelivery(currentPower)) return@synchronized
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastWakeAt < MeshPowerPolicy.WAKE_COOLDOWN_MS) return@synchronized
+        lastWakeAt = now
+        runCatching {
+            val lock = wakeLock ?: powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "RezvanMesh::Delivery"
+            ).apply { setReferenceCounted(false) }.also { wakeLock = it }
+            if (!lock.isHeld) lock.acquire(MeshPowerPolicy.WAKE_TIMEOUT_MS)
+        }.onFailure { DiagLogger.err("SERVICE", "Delivery wake lease unavailable", it) }
+        Unit
+    }
+
+    private fun releaseDeliveryWakeLock() = synchronized(powerLock) {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        Unit
     }
 
     private fun loadIdentityAndInitEngine() {
@@ -178,18 +257,21 @@ class RezvanRadioService : Service() {
                             throw e
                         } catch (_: Exception) {
                             DiagLogger.err("SERVICE", "Database unavailable; mesh delivery paused")
-                            stopSelf()
+                            failStart("Encrypted database unavailable; recovery required")
                             return@launch
                         }
                         DiagLogger.ble("Service seed bytes: ${seed.size}")
                         initMeshEngine(seed)
                         return@launch
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: com.rezvani.mesh.backup.IdentityStorageException) {
                     // Secure storage is unavailable on this device -- retrying won't
                     // help. Log and stop; MainActivity's blocking error screen is the
                     // user-facing signal for this, not the background service.
-                    DiagLogger.err("SERVICE", "Identity storage unavailable: ${e.message}", e)
+                    DiagLogger.err("SERVICE", "Identity storage unavailable", e)
+                    failStart("Identity storage unavailable; open app for recovery")
                     return@launch
                 } catch (e: Exception) {
                     DiagLogger.err("SERVICE", "Error loading identity: ${e.message}", e)
@@ -199,6 +281,7 @@ class RezvanRadioService : Service() {
                 delay(SEED_RETRY_DELAY_MS)
             }
             DiagLogger.ble("Seed loading failed after $SEED_MAX_RETRIES retries")
+            failStart("Identity is not available; open app to initialize or restore")
         }
     }
 
@@ -217,6 +300,7 @@ class RezvanRadioService : Service() {
                 (guard.getBoolean("native_state_initialized", false) ||
                     withContext(Dispatchers.IO) { deliveryRepo.hasReliableHistory() })) {
                 DiagLogger.err("SERVICE", "Native state is missing after initialization; recovery required")
+                failStart("Native state recovery required")
                 return
             }
             val initializedPtr = com.rezvani.mesh.MeshCore.tryNativeInit(seed, filesDir.absolutePath)
@@ -226,6 +310,7 @@ class RezvanRadioService : Service() {
                     "Mesh engine unavailable: native JNI symbols are missing or the library failed to load"
                 )
                 MeshServiceConnection.meshCorePtr.value = 0L
+                failStart("Native engine unavailable")
                 return
             }
             // No packet processing or UI handle publication until the initial
@@ -244,38 +329,50 @@ class RezvanRadioService : Service() {
             if (!committed || isDestroyed.get()) {
                 com.rezvani.mesh.MeshCore.nativeDestroy(initializedPtr)
                 DiagLogger.err("SERVICE", "Native state initialization checkpoint failed")
+                failStart("Secure state checkpoint failed")
                 return
             }
-            enginePtr = initializedPtr
-            // Canonical Node ID comes from the engine itself (SHA-256 of the
-            // derived Ed25519 public key) -- this is the exact value the
-            // engine puts in the `originator` field of every packet it sends.
-            // Previously this was independently recomputed in Kotlin from
-            // SHA-256(seed), which is a *different* value and silently broke
-            // self-loopback detection (see security audit finding #8).
-            ownNodeId = com.rezvani.mesh.MeshCore.nativeGetNodeId(enginePtr)
-            MeshServiceConnection.ownNodeId.value = ownNodeId?.copyOf()
-            if (ownNodeId != null) {
-                radioController?.setOwnNodeId(ownNodeId!!)
+            // Publish ownership on main, serialized against onDestroy. An
+            // unpublished native handle must be destroyed even on cancellation.
+            var published = false
+            try {
+                withContext(Dispatchers.Main) {
+                    if (isDestroyed.get()) return@withContext
+                    val nodeId = com.rezvani.mesh.MeshCore.nativeGetNodeId(initializedPtr)
+                    if (nodeId == null || nodeId.size != 8) {
+                        failStart("Native identity unavailable")
+                        return@withContext
+                    }
+                    enginePtr = initializedPtr
+                    published = true
+                    ownNodeId = nodeId
+                    MeshServiceConnection.ownNodeId.value = nodeId.copyOf()
+                    radioController?.setOwnNodeId(nodeId)
+                    MeshServiceConnection.meshCorePtr.value = initializedPtr
+                    val batteryIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    batteryIntent?.let { batteryReceiver.onReceive(this@RezvanRadioService, it) }
+                    getSharedPreferences("rezvan_settings", Context.MODE_PRIVATE)
+                        .registerOnSharedPreferenceChangeListener(prefsListener)
+                    applyPowerOverride()
+                    radioController?.startWifiDirectDiscovery()
+                    initialized = true
+                    MeshServiceConnection.onServiceConnected(this@RezvanRadioService)
+                    updateRuntimeStatus()
+                }
+            } finally {
+                if (!published) com.rezvani.mesh.MeshCore.nativeDestroy(initializedPtr)
             }
-            DiagLogger.ble("initializeMeshEngine called")
-            DiagLogger.ble("MeshCore initialised, ptr=$enginePtr")
-            MeshServiceConnection.meshCorePtr.value = enginePtr
-            radioController?.startWifiDirectDiscovery()
-
-            // Power management: feed battery to the engine and apply any
-            // Settings override, live.
-            registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            getSharedPreferences("rezvan_settings", Context.MODE_PRIVATE)
-                .registerOnSharedPreferenceChangeListener(prefsListener)
-            applyPowerOverride()
+            if (!published) return
 
             // Channel keys are restored last: it is the only part of start-up
             // that needs the database, and doing it after the engine is live
             // means the radio is already usable if it fails.
             restoreChannelKeys()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            DiagLogger.err("SERVICE", "Engine init failed: ${e.message}", e)
+            DiagLogger.err("SERVICE", "Engine init failed", e)
+            failStart("Secure engine initialization failed")
         }
     }
 
@@ -364,42 +461,61 @@ class RezvanRadioService : Service() {
         return com.rezvani.mesh.MeshCore.nativeRemoveChannelKey(ptr, channelId)
     }
 
-    /** Pushes the latest battery reading into the engine; also re-applies the
-     *  current power override so the effective state stays correct. */
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
-            if (enginePtr == 0L || i == null) return
+            if (enginePtr == 0L || i == null || isDestroyed.get()) return
             val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-            val pct = (level * 100 / scale).coerceIn(0, 100)
+            val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (level < 0 || scale <= 0) return
+            val pct = (level * 100L / scale).toInt().coerceIn(0, 100)
             val status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                status == BatteryManager.BATTERY_STATUS_FULL
-            com.rezvani.mesh.MeshCore.nativeUpdateBattery(enginePtr, pct, charging)
-            radioController?.updateTransportBattery(pct, charging)
-            // Push to UI StateFlows so NetworkScreen + any other screen can read it
-            com.rezvani.mesh.MeshServiceConnection.batteryLevel.value = pct
-            com.rezvani.mesh.MeshServiceConnection.isCharging.value = charging
+            synchronized(powerLock) {
+                batteryPercent = pct
+                charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    status == BatteryManager.BATTERY_STATUS_FULL
+                com.rezvani.mesh.MeshCore.nativeUpdateBattery(enginePtr, pct, charging)
+                radioController?.updateTransportBattery(pct, charging)
+                MeshServiceConnection.batteryLevel.value = pct
+                MeshServiceConnection.isCharging.value = charging
+            }
             applyPowerOverride()
         }
     }
 
-    /** Reads the saved power override and applies it (or clears it) on the engine. */
-    private fun applyPowerOverride() {
-        if (enginePtr == 0L) return
+    private fun applyPowerOverride(): Unit = synchronized(powerLock) {
+        val ptr = enginePtr
+        if (ptr == 0L || isDestroyed.get()) return@synchronized
         val ov = getSharedPreferences("rezvan_settings", Context.MODE_PRIVATE)
             .getString("power_override", null)
-        if (ov == null) {
-            com.rezvani.mesh.MeshCore.nativeClearPowerOverride(enginePtr)
-        } else {
-            runCatching { PowerState.valueOf(ov).ordinal }.getOrNull()?.let {
-                com.rezvani.mesh.MeshCore.nativeSetPowerOverride(enginePtr, it)
-            }
+        val requested = ov?.let { runCatching { PowerState.valueOf(it).ordinal }.getOrNull() }
+        val thermal = if (Build.VERSION.SDK_INT >= 29) powerManager.currentThermalStatus else 0
+        val effective = MeshPowerPolicy.effective(batteryPercent, charging, requested,
+            powerManager.isPowerSaveMode, powerManager.isDeviceIdleMode, thermal,
+            android.os.SystemClock.elapsedRealtime() < emergencyUntil)
+        if (effective == lastAppliedPower && thermal == lastThermal) return@synchronized
+        com.rezvani.mesh.MeshCore.nativeSetPowerOverride(ptr, effective)
+        lastAppliedPower = effective
+        lastThermal = thermal
+        currentPower = effective
+        radioController?.applyPowerPolicy(effective, thermal)
+        if (!MeshPowerPolicy.mayWakeForDelivery(effective)) releaseDeliveryWakeLock()
+        DiagLogger.ble("Effective radio power state=$effective")
+    }
+
+    private fun beginEmergencyLease(): Unit = synchronized(powerLock) {
+        if (android.os.SystemClock.elapsedRealtime() >= emergencyUntil) {
+            emergencyUntil = android.os.SystemClock.elapsedRealtime() + MeshPowerPolicy.EMERGENCY_LEASE_MS
+            applyPowerOverride()
         }
     }
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "power_override") applyPowerOverride()
+        if (key == "power_override") {
+            if (getSharedPreferences("rezvan_settings", Context.MODE_PRIVATE)
+                    .getString("power_override", null) == "EMERGENCY") beginEmergencyLease()
+            else synchronized(powerLock) { emergencyUntil = 0L }
+            applyPowerOverride()
+        }
     }
 
     private fun startPeriodicTick() {
@@ -409,6 +525,8 @@ class RezvanRadioService : Service() {
                 delay(1000L)
                 if (enginePtr == 0L) continue
                 try {
+                    applyPowerOverride()
+                    withContext(Dispatchers.Main) { updateRuntimeStatus() }
                     val result = withContext(Dispatchers.IO) {
                         com.rezvani.mesh.MeshCore.nativeTick(enginePtr)
                     }
@@ -437,6 +555,8 @@ class RezvanRadioService : Service() {
                         ticksSinceSave = 0
                         saveEngineState()
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     DiagLogger.err("SERVICE", "Tick error: ${e.message}", e)
                 }
@@ -472,9 +592,14 @@ class RezvanRadioService : Service() {
                                 deliveryRepo.cleanupExpiredIncompleteTransfers(now - 30L * 24 * 60 * 60 * 1000)
                             }
                         }
+                        if (currentPower == MeshPowerPolicy.DEAD || radioController?.canAttemptDelivery() != true) {
+                            delay(1000L)
+                            continue
+                        }
                         for (row in deliveryRepo.dueDirect(owner, now, 8)) {
                             ensureActive()
-                            if (isDestroyed.get() || ownNodeId?.joinToString("") { "%02x".format(it) } != owner) break
+                            if (isDestroyed.get() || currentPower == MeshPowerPolicy.DEAD || radioController?.canAttemptDelivery() != true ||
+                                ownNodeId?.joinToString("") { "%02x".format(it) } != owner) break
                             val attemptAt = System.currentTimeMillis()
                             val backoff = DeliveryRetryPolicy.backoffMs(row.deliveryAttempts)
                             val attempt = deliveryRepo.claimDirect(row, owner, attemptAt, attemptAt + backoff) ?: continue
@@ -488,6 +613,7 @@ class RezvanRadioService : Service() {
                             }
                             val recipient = ByteArray(8) { peer.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
                             if (!deliveryRepo.isDirectClaimActive(row.id, owner, attempt)) continue
+                            acquireDeliveryWakeLock()
                             val result = sendMessage(recipient, messageId, row.timestamp, row.type, body) {
                                 deliveryRepo.isDirectClaimActive(row.id, owner, attempt)
                             }
@@ -753,7 +879,9 @@ class RezvanRadioService : Service() {
                 com.rezvani.mesh.MeshCore.nativeSendBroadcast(enginePtr, message)
             } ?: return SendResult.Failed("Emergency alert rejected or rate limit reached")
             if (!withContext(Dispatchers.IO) { saveEngineState() }) return SendResult.Failed("Could not persist emergency state")
-            ActionDispatcher.dispatch(result, radioController!!)
+            beginEmergencyLease()
+            acquireDeliveryWakeLock()
+            ActionDispatcher.dispatch(result, radioController ?: return SendResult.NotReady)
         } catch (e: Exception) {
             DiagLogger.err("SERVICE", "Broadcast error: ${e.message}", e)
             SendResult.Failed(e.message ?: "Could not submit emergency alert to the mesh")
@@ -821,7 +949,14 @@ class RezvanRadioService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            MeshRuntime.report(MeshRuntime.State.STOPPED, "Stopped by user")
+            // A deliberate stop must survive sticky restart and activity recreation.
+            getSharedPreferences(SERVICE_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_USER_STOPPED, true).commit()
+        }
+        if (intent?.action == ACTION_STOP || userStopped() || !foregroundStarted) {
             stopSelf()
+            return START_NOT_STICKY
         }
         return START_STICKY
     }
@@ -836,6 +971,12 @@ class RezvanRadioService : Service() {
         // 1) Flip the destroyed flag FIRST so any coroutine that is racing to
         //    start a native call sees it and bails out.
         isDestroyed.set(true)
+        initialized = false
+        if (userStopped()) MeshRuntime.report(MeshRuntime.State.STOPPED, "Stopped by user")
+        else if (MeshRuntime.status.value.state != MeshRuntime.State.FAILED)
+            MeshRuntime.report(MeshRuntime.State.IDLE, "Service not running")
+        // Serialize against any outstanding battery/thermal policy JNI update.
+        synchronized(powerLock) { releaseDeliveryWakeLock() }
 
         // 2) Stop the periodic tick job, then cancel the whole service scope.
         //    Both are required: cancelling the scope alone would not interrupt a
@@ -875,11 +1016,14 @@ class RezvanRadioService : Service() {
 
         ownNodeId = null
         MeshServiceConnection.ownNodeId.value = null
+        if (MeshServiceConnection.activeService === this) MeshServiceConnection.onServiceDisconnected()
+        MeshServiceConnection.nodeCount.value = 0
+        MeshServiceConnection.signalStrength.value = "--"
         radioController?.onDestroy()
         radioController = null
         meshConnection = null
-        runCatching { wakeLock?.release() }
-        wakeLock = null
+        releaseDeliveryWakeLock()
+        synchronized(powerLock) { wakeLock = null }
         DiagLogger.ble("Service destroyed")
         super.onDestroy()
     }

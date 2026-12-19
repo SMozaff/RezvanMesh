@@ -44,6 +44,24 @@ fun SettingsScreen(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
     val scrollState = rememberScrollState()
+    val runtimeStatus by com.rezvani.mesh.radio.MeshRuntime.status.collectAsState()
+    val prefs = remember(context) {
+        context.getSharedPreferences(com.rezvani.mesh.radio.RezvanRadioService.SERVICE_PREFS, Context.MODE_PRIVATE)
+    }
+    var restartAfterBoot by remember { mutableStateOf(prefs.getBoolean(com.rezvani.mesh.radio.MeshRuntime.KEY_BOOT_RESTART, false)) }
+    var access by remember { mutableStateOf(com.rezvani.mesh.radio.MeshRuntime.inspect(context)) }
+    var radioCounters by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        access = com.rezvani.mesh.radio.MeshRuntime.inspect(context)
+    }
+    LaunchedEffect(context) {
+        while (true) {
+            access = com.rezvani.mesh.radio.MeshRuntime.inspect(context)
+            radioCounters = com.rezvani.mesh.MeshServiceConnection.activeServiceFlow.value
+                ?.getRadioController()?.snapshotCounters().orEmpty()
+            kotlinx.coroutines.delay(2_000L)
+        }
+    }
 
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showPowerDialog by remember { mutableStateOf(false) }
@@ -210,7 +228,8 @@ fun SettingsScreen(
                     icon = Icons.Default.BatteryStd,
                     title = stringResource(R.string.power_profile),
                     tint = SemWarning,
-                    subtitle = when (uiState.powerOverride ?: uiState.autoPowerState) {
+                    subtitle = if (runtimeStatus.state != com.rezvani.mesh.radio.MeshRuntime.State.READY &&
+                        runtimeStatus.state != com.rezvani.mesh.radio.MeshRuntime.State.PAUSED) "Engine unavailable" else when (uiState.autoPowerState) {
                         PowerState.EMERGENCY  -> stringResource(R.string.power_emergency)
                         PowerState.ACTIVE     -> stringResource(R.string.power_active)
                         PowerState.BALANCED   -> stringResource(R.string.power_balanced)
@@ -222,6 +241,8 @@ fun SettingsScreen(
                     onClick = { showPowerDialog = true }
                 )
                 if (uiState.powerOverride != null) {
+                    Text("Requested: ${uiState.powerOverride}; effective state may be constrained by Android.",
+                        modifier = Modifier.padding(horizontal = 16.dp))
                     TextButton(
                         onClick = { viewModel.clearPowerOverride() },
                         modifier = Modifier.padding(start = 72.dp)
@@ -235,6 +256,60 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.system_power_settings_description),
                     onClick = { viewModel.openSystemPowerSettings() }
                 )
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+
+            SettingsSection(title = "Background execution") {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Text("Service: ${runtimeStatus.state.name.lowercase()}")
+                    Text(runtimeStatus.detail)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Restart after reboot")
+                            Text("Opt in to a best-effort restart after unlock. Explicit Stop overrides this setting.",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(checked = restartAfterBoot, onCheckedChange = {
+                            restartAfterBoot = it
+                            prefs.edit().putBoolean(com.rezvani.mesh.radio.MeshRuntime.KEY_BOOT_RESTART, it).apply()
+                        })
+                    }
+                    prefs.getString(com.rezvani.mesh.radio.MeshRuntime.KEY_BOOT_RESULT, null)?.let {
+                        Text("Last boot: $it", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Text("Notification: " + if (access.notificationVisible) "enabled" else "hidden or blocked")
+                    Text("System background restriction: " + if (access.backgroundRestricted) "restricted" else "not reported")
+                    Text("Battery optimization exemption: " + if (access.batteryExempt) "granted" else "not granted")
+                    Text("Bluetooth: " + if (!access.blePermission) "permission unavailable" else if (access.bluetoothOn) "on" else "off")
+                    Text("Wi-Fi Direct: " + if (!access.wifiPermission) "permission unavailable" else if (access.wifiOn) "Wi-Fi on" else "Wi-Fi off")
+                    Text("Local BLE scan registration: ${if (radioCounters["scanning"] == 1L) "active" else "inactive"}")
+                    Text("Local advertising: ${if (radioCounters["advertising"] == 1L) "active" else "inactive"}")
+                    Text("Ready links: BLE ${radioCounters["ble_links_ready"] ?: 0L}, Wi-Fi ${radioCounters["wifi_ready"] ?: 0L}")
+                    Text("Reconnect attempts: BLE ${radioCounters["ble_reconnect_attempts"] ?: 0L}, Wi-Fi ${radioCounters["wifi_reconnect_attempts"] ?: 0L}")
+                    Text("Android and OEM power controls may interrupt activity. Force-stop prevents automatic recovery until you reopen the app.")
+                    TextButton(onClick = {
+                        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                            androidx.core.content.ContextCompat.checkSelfPermission(context,
+                                android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            runCatching { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)) }
+                        }
+                    }) { Text("Notification permissions") }
+                    TextButton(onClick = {
+                        runCatching { context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            android.net.Uri.parse("package:${context.packageName}"))) }
+                    }) { Text("App and OEM battery settings") }
+                    TextButton(onClick = {
+                        val stop = android.content.Intent(context, com.rezvani.mesh.radio.RezvanRadioService::class.java)
+                            .setAction(com.rezvani.mesh.radio.RezvanRadioService.ACTION_STOP)
+                        // Explicit app action remains available even when the notification is hidden.
+                        prefs.edit().putBoolean(com.rezvani.mesh.radio.RezvanRadioService.KEY_USER_STOPPED, true).commit()
+                        runCatching { context.stopService(stop) }
+                    }) { Text("Stop mesh") }
+                }
             }
 
             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -577,11 +652,11 @@ fun SettingsItem(
 }
 
 fun getPowerStateDescription(state: PowerState): String = when (state) {
-    PowerState.EMERGENCY  -> "2-4 hours battery, maximum range"
-    PowerState.ACTIVE     -> "4-6 hours, high performance"
-    PowerState.BALANCED   -> "8-12 hours, default"
-    PowerState.POWER_SAVER -> "24-36 hours, reduced range"
-    PowerState.MINIMAL    -> "48+ hours, listen only"
-    PowerState.HIBERNATION -> "7+ days, beacon only"
-    PowerState.DEAD       -> "Critical reserve"
+    PowerState.EMERGENCY  -> "Temporary priority for up to two minutes, subject to system limits"
+    PowerState.ACTIVE     -> "High discovery mode; measured battery usage unavailable"
+    PowerState.BALANCED   -> "Balanced discovery mode"
+    PowerState.POWER_SAVER -> "Low-power BLE; no new Wi-Fi group discovery"
+    PowerState.MINIMAL    -> "Low-power BLE scanning; advertising disabled"
+    PowerState.HIBERNATION -> "Constrained BLE discovery; Wi-Fi links suspended"
+    PowerState.DEAD       -> "New radio activity suspended"
 }
