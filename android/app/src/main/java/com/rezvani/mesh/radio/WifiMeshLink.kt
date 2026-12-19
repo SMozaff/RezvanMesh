@@ -4,7 +4,6 @@ import java.io.IOException
 import java.net.ProtocolException
 import java.net.Socket
 import java.security.SecureRandom
-import java.util.ArrayDeque
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
@@ -22,8 +21,7 @@ internal class WifiMeshLink(
     private val onClosed: (WifiMeshLink) -> Unit
 ) {
     private val lock = Object()
-    private val queue = ArrayDeque<ByteArray>()
-    private var bytes = 0
+    private val queue = BoundedPacketQueue(MAX_PACKETS, MAX_BYTES)
     @Volatile private var closed = false
     @Volatile var nodeHex: String? = null
         private set
@@ -31,7 +29,7 @@ internal class WifiMeshLink(
     @Volatile var setupMillis: Long? = null
         private set
     val isReady: Boolean get() = !closed && nodeHex != null
-    val queuedBytes: Int get() = synchronized(lock) { bytes }
+    val queuedBytes: Int get() = synchronized(lock) { queue.bytes }
     val throughput: Long? get() = rate
 
     fun start() {
@@ -94,17 +92,7 @@ internal class WifiMeshLink(
 
     /** Includes the in-flight packet in capacity until write completion. */
     fun offer(packet: ByteArray): Boolean = synchronized(lock) {
-        val urgent = isEmergencyPacket(packet)
-        if (!urgent && (queue.size >= MAX_PACKETS - 4 || packet.size > MAX_BYTES - bytes - 4096)) return@synchronized false
-        if (urgent && queue.count(::isEmergencyPacket) >= 4) return@synchronized false
-        if (!isReady || packet.size !in 34..MAX_PACKET ||
-            queue.size >= MAX_PACKETS || packet.size > MAX_BYTES - bytes) return@synchronized false
-        if (urgent && queue.isNotEmpty()) {
-            val head = queue.removeFirst()
-            queue.addFirst(packet.copyOf())
-            queue.addFirst(head)
-        } else queue.addLast(packet.copyOf())
-        bytes += packet.size
+        if (!isReady || packet.size !in 34..MAX_PACKET || !queue.offer(packet)) return@synchronized false
         lock.notifyAll()
         true
     }
@@ -116,9 +104,9 @@ internal class WifiMeshLink(
             var windowBytes = 0
             while (true) {
                 val packet = synchronized(lock) {
-                    while (!closed && queue.isEmpty()) lock.wait()
+                    while (!closed && queue.size == 0) lock.wait()
                     if (closed) return
-                    queue.first
+                    queue.peek() ?: return
                 }
                 // Half the receiver budget per local one-second window, so
                 // two adjacent windows still fit the receive cap.
@@ -145,8 +133,7 @@ internal class WifiMeshLink(
                 rate = rate?.let { (it * 3 + sample) / 4 } ?: sample
                 synchronized(lock) {
                     if (closed) return
-                    queue.removeFirst()
-                    bytes -= packet.size
+                    queue.poll()
                 }
             }
         } catch (_: Exception) {
@@ -167,7 +154,6 @@ internal class WifiMeshLink(
             if (closed) return
             closed = true
             queue.clear()
-            bytes = 0
             lock.notifyAll()
         }
         try { socket.close() } catch (_: IOException) {}
@@ -176,6 +162,6 @@ internal class WifiMeshLink(
     companion object {
         const val MAX_PACKET = 65535
         private const val MAX_PACKETS = 64
-        private const val MAX_BYTES = 512 * 1024
+        const val MAX_BYTES = 512 * 1024
     }
 }

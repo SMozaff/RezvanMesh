@@ -1,9 +1,6 @@
 package com.rezvani.mesh.utils
 
-import android.content.ContentValues
 import android.content.Context
-import android.os.Environment
-import android.provider.MediaStore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +40,7 @@ object DiagLogger {
     val entries: StateFlow<List<DiagEntry>> = _entries.asStateFlow()
 
     // Background writer
+    private val droppedWrites = java.util.concurrent.atomic.AtomicLong()
     private val writeChannel = Channel<DiagEntry>(capacity = 1024)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var logFile: File? = null
@@ -86,8 +84,8 @@ object DiagLogger {
             System.currentTimeMillis(), sessionId, tag.take(32), level,
             DiagnosticRedactor.redact(msg)
         )
-        _entries.value = (_entries.value + entry).takeLast(2000)
-        writeChannel.trySend(entry)
+        synchronized(this) { _entries.value = (_entries.value + entry).takeLast(2000) }
+        if (writeChannel.trySend(entry).isFailure) droppedWrites.incrementAndGet()
     }
 
     /** Convenience overload for backward compatibility. */
@@ -123,6 +121,16 @@ object DiagLogger {
         appContext?.let { err(it, tag, msg, t) }
     }
 
+    fun snapshotCounters(): Map<String, Long> {
+        val entries = _entries.value
+        return mapOf(
+            "buffered" to entries.size.toLong(),
+            "warnings" to entries.count { it.level == Level.WARN }.toLong(),
+            "errors" to entries.count { it.level == Level.ERROR }.toLong(),
+            "writer_dropped" to droppedWrites.get()
+        )
+    }
+
     /** Returns the current log file path. */
     fun currentLogFile(): File? = logFile
 
@@ -131,33 +139,4 @@ object DiagLogger {
         return logFile?.takeIf { it.exists() }?.readText() ?: "(no log file)"
     }
 
-    /**
-     * Export the current log into MediaStore Downloads as a *single* shareable file.
-     * Call this from a "Share Diagnostics" button – never from hot paths.
-     */
-    fun exportToDownloads(context: Context): android.net.Uri? {
-        val source = logFile ?: return null
-        if (!source.exists()) return null
-
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME,
-                "rezvan_${source.nameWithoutExtension}.txt")
-            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-            put(MediaStore.MediaColumns.RELATIVE_PATH,
-                Environment.DIRECTORY_DOWNLOADS)
-        }
-        val uri = context.contentResolver.insert(
-            MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
-        ) ?: return null
-
-        return try {
-            context.contentResolver.openOutputStream(uri)?.use { os ->
-                source.inputStream().use { it.copyTo(os) }
-            }
-            uri
-        } catch (t: Throwable) {
-            context.contentResolver.delete(uri, null, null)
-            null
-        }
-    }
 }

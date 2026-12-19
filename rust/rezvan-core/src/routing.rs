@@ -66,6 +66,8 @@ pub struct RoutingTable {
     /// audit finding #9: this function existed but was never called and had
     /// no data to purge with).
     current_tick: u64,
+    // Runtime-only liveness clock, separate from replay retention.
+    route_tick: u64,
     /// Bounded sliding windows for signature-verified relay packets only.
     /// The persisted representation remains a list of sequence numbers.
     relayed_seen: HashMap<NodeId, HashSet<u32>>,
@@ -97,6 +99,7 @@ impl RoutingTable {
             last_packet_seq: HashMap::new(),
             replay_last_seen_tick: HashMap::new(),
             current_tick: 0,
+            route_tick: 0,
             relayed_seen: HashMap::new(),
             relayed_seen_last_tick: HashMap::new(),
         }
@@ -113,7 +116,41 @@ impl RoutingTable {
 
     /// Advance the logical clock. Call once per `MeshEngine::tick()`.
     pub fn advance_tick(&mut self) {
-        self.current_tick = self.current_tick.wrapping_add(1);
+        self.advance_replay_tick();
+        self.route_tick = self.route_tick.saturating_add(1);
+    }
+
+    pub(crate) fn advance_replay_tick(&mut self) {
+        self.current_tick = self.current_tick.saturating_add(1);
+    }
+
+    /// Elapsed liveness time may include hours of device sleep. It must not
+    /// fast-forward replay retention or signed-packet sequence counters.
+    pub(crate) fn advance_liveness(&mut self, seconds: u64) {
+        self.route_tick = self.route_tick.saturating_add(seconds);
+        if seconds > 0 {
+            self.purge_live_routes(120);
+        }
+    }
+
+    pub(crate) fn resource_counts(&self) -> (usize, usize, usize) {
+        (
+            self.routes.len(),
+            self.routes.values().map(Vec::len).sum(),
+            self.relayed_seen.len(),
+        )
+    }
+
+    pub(crate) fn invalidate_live_routes(&mut self) {
+        self.routes.clear();
+    }
+
+    fn purge_live_routes(&mut self, max_age: u64) {
+        let now = self.route_tick;
+        self.routes.retain(|_, entries| {
+            entries.retain(|e| now.saturating_sub(e.last_seen_tick) <= max_age);
+            !entries.is_empty()
+        });
     }
 
     /// Read the logical clock without needing `&mut self`.
@@ -278,7 +315,7 @@ impl RoutingTable {
             // rejection, verification, and the weak-link cutoff (`lq == 0`
             // returns early above) -- it is real, current information about
             // this route, so it is always routing-table-relevant.
-            existing.last_seen_tick = self.current_tick;
+            existing.last_seen_tick = self.route_tick;
             if new_metric < existing.metric {
                 existing.metric = new_metric;
                 existing.link_quality = lq;
@@ -290,7 +327,7 @@ impl RoutingTable {
             next_hop: beacon.originator,
             metric: new_metric,
             link_quality: lq,
-            last_seen_tick: self.current_tick,
+            last_seen_tick: self.route_tick,
         });
         entries.sort_by_key(|a| a.metric);
         entries.truncate(3);
@@ -330,7 +367,7 @@ impl RoutingTable {
             .and_then(|entries| {
                 entries.iter().find(|entry| {
                     entry.next_hop == via
-                        && self.current_tick.saturating_sub(entry.last_seen_tick) <= 120
+                        && self.route_tick.saturating_sub(entry.last_seen_tick) <= 120
                 })
             })
             .cloned()
@@ -351,13 +388,13 @@ impl RoutingTable {
         if let Some(entry) = entries.iter_mut().find(|entry| entry.next_hop == via) {
             entry.metric = metric;
             entry.link_quality = quality;
-            entry.last_seen_tick = self.current_tick;
+            entry.last_seen_tick = self.route_tick;
         } else {
             entries.push(RouteEntry {
                 next_hop: via,
                 metric,
                 link_quality: quality,
-                last_seen_tick: self.current_tick,
+                last_seen_tick: self.route_tick,
             });
         }
         entries.sort_by_key(|entry| entry.metric);
@@ -514,7 +551,7 @@ impl RoutingTable {
             // refresh (line above) is always routing-table-relevant, not
             // just a metric improvement -- see that function's comment for
             // the full reasoning.
-            existing.last_seen_tick = self.current_tick;
+            existing.last_seen_tick = self.route_tick;
             if new_metric < existing.metric {
                 existing.metric = new_metric;
                 existing.link_quality = lq;
@@ -526,7 +563,7 @@ impl RoutingTable {
             next_hop: header.originator,
             metric: new_metric,
             link_quality: lq,
-            last_seen_tick: self.current_tick,
+            last_seen_tick: self.route_tick,
         });
         entries.sort_by_key(|a| a.metric);
         entries.truncate(3);
@@ -556,11 +593,8 @@ impl RoutingTable {
     /// is never purged -- at the cost of the unbounded growth this was
     /// meant to avoid.
     pub fn purge_stale(&mut self, max_age_ticks: u64) {
+        self.purge_live_routes(max_age_ticks);
         let now = self.current_tick;
-        self.routes.retain(|_, entries| {
-            entries.retain(|e| now.saturating_sub(e.last_seen_tick) <= max_age_ticks);
-            !entries.is_empty()
-        });
 
         // Bound the *number* of tracked identities, not just how long each one
         // is remembered.
@@ -663,7 +697,9 @@ impl RoutingTable {
                         next_hop: e.next_hop,
                         metric: e.metric,
                         link_quality: e.link_quality,
-                        last_seen_tick: e.last_seen_tick,
+                        last_seen_tick: self
+                            .current_tick
+                            .saturating_sub(self.route_tick.saturating_sub(e.last_seen_tick)),
                     })
                     .collect();
                 (*dest, entries)
@@ -750,6 +786,7 @@ impl RoutingTable {
         self.last_packet_seq = state.last_packet_seq.into_iter().collect();
         self.replay_last_seen_tick = state.replay_last_seen_tick.into_iter().collect();
         self.current_tick = state.current_tick;
+        self.route_tick = state.current_tick;
         self.relayed_seen.clear();
         self.relayed_seen_last_tick.clear();
         let ticks: HashMap<_, _> = state.relayed_seen_last_tick.into_iter().collect();
@@ -1278,6 +1315,26 @@ mod tests {
 #[cfg(test)]
 mod phase03_replay_tests {
     use super::*;
+
+    #[test]
+    fn elapsed_liveness_expires_route_without_discarding_replay_window() {
+        let mut routes = RoutingTable::new([0; 8]);
+        let peer = [1; 8];
+        routes.test_only_set_routes(
+            peer,
+            vec![RouteEntry {
+                next_hop: peer,
+                metric: 1,
+                link_quality: 100,
+                last_seen_tick: 0,
+            }],
+        );
+        assert!(!routes.seen_and_record(peer, 7));
+        routes.advance_liveness(121);
+        assert!(routes.get_routes(&peer).is_empty());
+        assert!(routes.seen_and_record(peer, 7));
+        assert_eq!(routes.current_tick_value(), 0);
+    }
 
     #[test]
     fn signed_window_accepts_reordering_and_wrap_but_rejects_replays() {

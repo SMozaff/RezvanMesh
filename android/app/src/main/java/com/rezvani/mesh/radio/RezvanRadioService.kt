@@ -343,6 +343,7 @@ class RezvanRadioService : Service() {
                         failStart("Native identity unavailable")
                         return@withContext
                     }
+                    com.rezvani.mesh.MeshCore.nativeAdvanceElapsed(initializedPtr, android.os.SystemClock.elapsedRealtime())
                     enginePtr = initializedPtr
                     published = true
                     ownNodeId = nodeId
@@ -528,7 +529,7 @@ class RezvanRadioService : Service() {
                     applyPowerOverride()
                     withContext(Dispatchers.Main) { updateRuntimeStatus() }
                     val result = withContext(Dispatchers.IO) {
-                        com.rezvani.mesh.MeshCore.nativeTick(enginePtr)
+                        com.rezvani.mesh.MeshCore.nativeTickElapsed(enginePtr, android.os.SystemClock.elapsedRealtime())
                     }
                     if (result != null) {
                         radioController?.let { ActionDispatcher.dispatch(result, it) }
@@ -536,8 +537,10 @@ class RezvanRadioService : Service() {
 
                     // Relay retries have their own bounded batch. Persist the
                     // updated retry counters and signing sequence before radio dispatch.
+                    val regularAllowed = (radioController?.deliveryBatchLimit() ?: 0) > 0
+                    if (!regularAllowed) congestionDeferred.incrementAndGet()
                     val relayResult = withContext(Dispatchers.IO) {
-                        com.rezvani.mesh.MeshCore.nativeDrainRelayQueue(enginePtr)
+                        com.rezvani.mesh.MeshCore.nativeDrainRelayQueueAdaptive(enginePtr, regularAllowed)
                     }
                     if (relayResult != null && withContext(Dispatchers.IO) { saveEngineState() }) {
                         radioController?.let { ActionDispatcher.dispatch(relayResult, it) }
@@ -551,7 +554,6 @@ class RezvanRadioService : Service() {
                     // that only happened in onDestroy would lose everything
                     // exactly when it mattered most.
                     if (++ticksSinceSave >= STATE_SAVE_INTERVAL_TICKS) {
-                        com.rezvani.mesh.MeshCore.nativeExpireSessions(enginePtr, System.currentTimeMillis(), 30L * 24 * 60 * 60 * 1000)
                         ticksSinceSave = 0
                         saveEngineState()
                     }
@@ -596,10 +598,20 @@ class RezvanRadioService : Service() {
                             delay(1000L)
                             continue
                         }
-                        for (row in deliveryRepo.dueDirect(owner, now, 8)) {
+                        val batch = radioController?.deliveryBatchLimit() ?: 0
+                        if (batch == 0) {
+                            congestionDeferred.incrementAndGet()
+                            delay(1000L)
+                            continue
+                        }
+                        for (row in deliveryRepo.dueDirect(owner, now, batch)) {
                             ensureActive()
                             if (isDestroyed.get() || currentPower == MeshPowerPolicy.DEAD || radioController?.canAttemptDelivery() != true ||
                                 ownNodeId?.joinToString("") { "%02x".format(it) } != owner) break
+                            if (radioController?.deliveryBatchLimit() == 0) {
+                                congestionDeferred.incrementAndGet()
+                                break
+                            }
                             val attemptAt = System.currentTimeMillis()
                             val backoff = DeliveryRetryPolicy.backoffMs(row.deliveryAttempts)
                             val attempt = deliveryRepo.claimDirect(row, owner, attemptAt, attemptAt + backoff) ?: continue
@@ -701,6 +713,7 @@ class RezvanRadioService : Service() {
             return false
         }
         val ok = runCatching {
+            com.rezvani.mesh.MeshCore.nativeAdvanceElapsed(ptr, android.os.SystemClock.elapsedRealtime())
             com.rezvani.mesh.MeshCore.nativeSaveState(ptr, filesDir.absolutePath, seed)
         }.getOrElse { e ->
             DiagLogger.err("SERVICE", "Engine state save failed: ${e.message}", e)
@@ -709,6 +722,17 @@ class RezvanRadioService : Service() {
         DiagLogger.ble("Engine state saved=$ok")
         return ok
     }
+
+    private val ingressRejected = java.util.concurrent.atomic.AtomicLong()
+    private val congestionDeferred = java.util.concurrent.atomic.AtomicLong()
+
+    fun snapshotResourceCounters(): Map<String, Long> = mapOf(
+        "ingress_rejected" to ingressRejected.get(),
+        "ingress_available_slots" to ingressSlots.availablePermits().toLong(),
+        "congestion_deferred" to congestionDeferred.get(),
+        "power_state" to currentPower.toLong(),
+        "thermal_status" to lastThermal.toLong()
+    ) + (radioController?.snapshotCounters() ?: emptyMap())
 
     private val ingressSlots = java.util.concurrent.Semaphore(128)
 
@@ -719,10 +743,14 @@ class RezvanRadioService : Service() {
         com.rezvani.mesh.MeshCore.nativeVerifyWifiLink(enginePtr, transcript, proof)
 
     fun onPacketReceived(data: ByteArray, rssi: Int) {
-        if (enginePtr == 0L || isDestroyed.get() || !ingressSlots.tryAcquire()) return
+        if (enginePtr == 0L || isDestroyed.get() || data.size !in 1..65535 || !ingressSlots.tryAcquire()) {
+            ingressRejected.incrementAndGet()
+            return
+        }
         serviceScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
+                    com.rezvani.mesh.MeshCore.nativeAdvanceElapsed(enginePtr, android.os.SystemClock.elapsedRealtime())
                     com.rezvani.mesh.MeshCore.nativeProcessIncoming(enginePtr, data, rssi, System.currentTimeMillis() * 1000)
                 }
                 if (result != null && !withContext(Dispatchers.IO) { saveEngineState() }) return@launch
@@ -801,6 +829,7 @@ class RezvanRadioService : Service() {
         return try {
             val radio = radioController ?: return SendResult.NotReady
             val target = withContext(Dispatchers.IO) {
+                com.rezvani.mesh.MeshCore.nativeAdvanceElapsed(enginePtr, android.os.SystemClock.elapsedRealtime())
                 com.rezvani.mesh.MeshCore.nativeReliableNextHop(enginePtr, recipient)
             } ?: return SendResult.NoReachablePeer
             val targetHex = target.joinToString("") { "%02x".format(it) }

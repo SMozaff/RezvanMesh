@@ -37,6 +37,8 @@ pub struct MeshEngine {
     managed_channels: Vec<crate::managed_channel::Channel>,
     channel_transitions: Vec<crate::managed_channel::Transition>,
     channel_sync_cursor: usize,
+    elapsed_ms: Option<u64>,
+    route_elapsed_remainder_ms: u64,
 }
 
 impl MeshEngine {
@@ -70,10 +72,49 @@ impl MeshEngine {
             managed_channels: Vec::new(),
             channel_transitions: Vec::new(),
             channel_sync_cursor: 0,
+            elapsed_ms: None,
+            route_elapsed_remainder_ms: 0,
         }
     }
 
     pub fn tick(&mut self) -> Vec<Action> {
+        self.routing.advance_tick();
+        self.tick_inner()
+    }
+
+    /// Absolute elapsedRealtime milliseconds supplied by Android. Ignore stale
+    /// concurrent observations; do not generate catch-up network traffic.
+    pub fn advance_elapsed(&mut self, elapsed_ms: u64) {
+        let first = self.elapsed_ms.is_none();
+        let delta = match self.elapsed_ms {
+            Some(previous) if elapsed_ms >= previous => elapsed_ms - previous,
+            Some(_) => return,
+            None => 0,
+        };
+        self.elapsed_ms = Some(elapsed_ms);
+        let total = self.route_elapsed_remainder_ms.saturating_add(delta);
+        self.route_elapsed_remainder_ms = total % 1_000;
+        let seconds = total / 1_000;
+        self.routing.advance_liveness(seconds);
+        if seconds > 0 || first {
+            self.sessions
+                .expire_sessions_elapsed(seconds * 1_000, 30 * 24 * 60 * 60 * 1_000);
+        }
+    }
+
+    pub fn tick_elapsed(&mut self, elapsed_ms: u64) -> Vec<Action> {
+        self.advance_elapsed(elapsed_ms);
+        self.routing.advance_replay_tick();
+        self.tick_inner()
+    }
+
+    /// A process restart must re-discover live neighbors; replay windows,
+    /// identities, durable messages and custody state remain restored.
+    pub fn invalidate_live_routes(&mut self) {
+        self.routing.invalidate_live_routes();
+    }
+
+    fn tick_inner(&mut self) -> Vec<Action> {
         self.ingress_packets = 0;
         let mut actions = Vec::new();
         // Sequence wraparound: ACCEPTED LIMITATION, deliberately not fixed.
@@ -102,7 +143,6 @@ impl MeshEngine {
         // by resetting the sequence to 0 on wrap, which would make every
         // node look like it restarted and re-open the replay window.
         self.adv_sequence = self.adv_sequence.wrapping_add(1);
-        self.routing.advance_tick();
 
         // Purge routes through peers we haven't heard from in a while.
         // 120 ticks at the default (fastest) beacon cadence is roughly a
@@ -2093,6 +2133,28 @@ impl MeshEngine {
 
     pub fn node_id(&self) -> NodeId {
         self.node_id
+    }
+
+    /// Aggregate resource counts for privacy-preserving diagnostics.
+    pub fn resource_snapshot(&self) -> Vec<u8> {
+        let (destinations, routes, replay_origins) = self.routing.resource_counts();
+        let (sessions, alternate_sessions, peer_keys) = self.sessions.resource_counts();
+        serde_json::to_vec(&serde_json::json!({
+            "route_destinations": destinations,
+            "route_candidates": routes,
+            "replay_origins": replay_origins,
+            "sessions": sessions,
+            "alternate_sessions": alternate_sessions,
+            "peer_keys": peer_keys,
+            "relay_queue": self.relay_queue.len(),
+            "room_journal": self.room_events.len(),
+            "custody_receipts": self.custody_receipts.len(),
+            "emergency_records": self.emergency_seen.len(),
+            "managed_channels": self.managed_channels.len(),
+            "channel_transitions": self.channel_transitions.len(),
+            "ingress_packets_since_tick": self.ingress_packets,
+        }))
+        .unwrap_or_default()
     }
 
     /// Snapshot of the routing table for diagnostics: for each known

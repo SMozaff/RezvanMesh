@@ -17,6 +17,12 @@ class AdaptiveTransportPolicyTest {
         assertEquals(emptyList<LinkKind>(), AdaptiveTransportPolicy.order(1, 80, false, listOf(ble.copy(ready = false))))
     }
 
+    @Test fun ordinaryTrafficRespectsEmergencyHeadroom() {
+        val almostFull = ble.copy(queuedBytes = 260000, maxQueuedBytes = 262144)
+        assertEquals(emptyList<LinkKind>(), AdaptiveTransportPolicy.order(64, 80, false, listOf(almostFull)))
+        assertEquals(listOf(LinkKind.BLE), AdaptiveTransportPolicy.order(64, 80, false, listOf(almostFull), urgent = true))
+    }
+
     @Test fun congestedBleAndLowBatteryInfluenceChoice() {
         assertEquals(LinkKind.WIFI, AdaptiveTransportPolicy.order(64, 80, false,
             listOf(ble.copy(queuedBytes = 100000), wifi)).first())
