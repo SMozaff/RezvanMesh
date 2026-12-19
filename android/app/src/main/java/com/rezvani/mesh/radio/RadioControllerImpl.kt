@@ -60,7 +60,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private val peerSeenAt = ConcurrentHashMap<String, Long>()
     @Volatile private var bleTrafficAllowed = false
     @Volatile private var wifiTrafficAllowed = false
-    private var powerState = MeshPowerPolicy.DEAD
+    @Volatile private var powerState = MeshPowerPolicy.DEAD
     private var thermalStatus = 0
     @Volatile private var wifiAccessEpoch = 0L
     private var wifiRefreshSerial = 0L
@@ -210,11 +210,26 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     fun isCurrentlyAdvertising(): Boolean = isAdvertising.get()
     fun isCurrentlyScanning(): Boolean = isScanning.get()
 
+    internal fun deliveryBatchLimit(): Int {
+        val occupancy = bleSenderMap.values.map { it.queuedBytes().toLong() * 100 / BLE_MAX_QUEUE_BYTES } +
+            wifiLinks.values.filter { it.isReady }.map { it.queuedBytes.toLong() * 100 / WifiMeshLink.MAX_BYTES }
+        return when {
+            occupancy.isEmpty() -> 2 // permit reconnect attempts
+            occupancy.all { it >= 75 } -> 0
+            occupancy.any { it >= 50 } -> 2
+            else -> 8
+        }
+    }
+
     fun snapshotCounters(): Map<String, Long> = mapOf(
         "rx_total" to rxTotal.get(), "rx_loopback" to rxLoopback.get(),
         "rx_peer" to rxPeer.get(), "tx_starts" to txStarts.get(),
         "scanning" to (if (isScanning.get()) 1L else 0L),
         "advertising" to (if (isAdvertising.get()) 1L else 0L),
+        "ble_queued_bytes" to bleSenderMap.values.sumOf { it.queuedBytes().toLong() },
+        "ble_pending_bytes" to synchronized(bleLinkLock) { pendingPacketsByMac.values.sumOf { it.bytes.toLong() } },
+        "wifi_queued_bytes" to wifiLinks.values.sumOf { it.queuedBytes.toLong() },
+        "delivery_batch_limit" to deliveryBatchLimit().toLong(),
         "wifi_ready" to wifiLinks.values.count { it.isReady }.toLong(),
         "wifi_handshake_ms_max" to (wifiLinks.values.mapNotNull { it.setupMillis }.maxOrNull() ?: 0L),
         "wifi_local_write_bps_max" to (wifiLinks.values.mapNotNull { it.throughput }.maxOrNull() ?: 0L),
@@ -786,12 +801,13 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             val own = ownNodeId
             // A Wi-Fi link admits only packets attributable to this immediate hop.
             if (wifi != null && own != null && data.size >= 34 && data.copyOfRange(3, 11).contentEquals(own)) add(LinkCapacity(LinkKind.WIFI, wifi.isReady,
-                WifiMeshLink.MAX_PACKET, wifi.queuedBytes, bytesPerSecond = wifi.throughput))
+                WifiMeshLink.MAX_PACKET, wifi.queuedBytes, bytesPerSecond = wifi.throughput, maxQueuedBytes = WifiMeshLink.MAX_BYTES))
             if (mac != null && ble != null) add(LinkCapacity(LinkKind.BLE, true,
                 BleFragmenter.maxPacketBytes(negotiatedMtuByMac[mac] ?: 23),
-                ble.queuedBytes(), cachedRssiMap[mac]))
+                ble.queuedBytes(), cachedRssiMap[mac], maxQueuedBytes = BLE_MAX_QUEUE_BYTES))
         }
-        for (link in AdaptiveTransportPolicy.order(data.size, transportBattery, transportCharging, candidates)) {
+        for (link in AdaptiveTransportPolicy.order(data.size, transportBattery, transportCharging, candidates,
+            urgent = isEmergencyPacket(data), powerSaver = powerState >= MeshPowerPolicy.SAVER)) {
             val accepted = when (link) {
                 LinkKind.WIFI -> wifi?.offer(data) == true
                 LinkKind.BLE -> ble?.send(data) == true

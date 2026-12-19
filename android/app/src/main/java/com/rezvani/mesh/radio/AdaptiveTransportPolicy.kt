@@ -11,16 +11,19 @@ internal data class LinkCapacity(
     val maxPacket: Int,
     val queuedBytes: Int,
     val rssi: Int? = null,
-    val bytesPerSecond: Long? = null
+    val bytesPerSecond: Long? = null,
+    val maxQueuedBytes: Int = Int.MAX_VALUE
 )
 
 internal object AdaptiveTransportPolicy {
     fun order(
-        size: Int, battery: Int, charging: Boolean, links: List<LinkCapacity>
-    ): List<LinkKind> = links.filter { it.ready && size in 1..it.maxPacket }
+        size: Int, battery: Int, charging: Boolean, links: List<LinkCapacity>, urgent: Boolean = false, powerSaver: Boolean = false
+    ): List<LinkKind> = links.filter { it.ready && size in 1..it.maxPacket &&
+            size.toLong() <= it.maxQueuedBytes.toLong() - it.queuedBytes - (if (urgent) 0 else 4096) }
         .sortedBy { link ->
-            val powerCost = if (link.kind == LinkKind.WIFI && battery <= 20 && !charging) 800L else 0L
-            val congestion = link.queuedBytes / 128L
+            val powerCost = if (link.kind == LinkKind.WIFI && (powerSaver || battery <= 20) && !charging && !urgent) 800L else 0L
+            val congestion = link.queuedBytes / 128L +
+                1000L * link.queuedBytes / link.maxQueuedBytes.coerceAtLeast(1)
             // Actual RSSI and completed-write throughput when available.
             // Unknown links use neutral provisional costs, not fake metrics.
             val transfer = link.bytesPerSecond?.takeIf { it > 0 }?.let {

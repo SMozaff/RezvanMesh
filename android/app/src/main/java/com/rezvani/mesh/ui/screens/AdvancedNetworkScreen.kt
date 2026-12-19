@@ -2,10 +2,13 @@
 
 package com.rezvani.mesh.ui.screens
 
-import android.content.Context
-import android.content.Intent
-import android.os.Environment
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.rezvani.mesh.utils.DiagnosticSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,14 +30,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.rezvani.mesh.BuildConfig
 import com.rezvani.mesh.ui.viewmodel.StatusViewModel
-import com.rezvani.mesh.utils.DiagLogger
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.*
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -43,6 +41,20 @@ fun AdvancedNetworkScreen(
     viewModel: StatusViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val snapshot = DiagnosticSnapshot.json(context)
+                    val stream = context.contentResolver.openOutputStream(uri, "wt")
+                        ?: error("Document unavailable")
+                    stream.use { it.write(snapshot.toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            Toast.makeText(context, if (result.isSuccess) "Diagnostics exported" else "Export failed", Toast.LENGTH_SHORT).show()
+        }
+    }
     val haptics = LocalHapticFeedback.current
     val uiState by viewModel.uiState.collectAsState()
 
@@ -181,19 +193,8 @@ fun AdvancedNetworkScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = {
-                val file = exportLogs(context)
-                if (file != null) {
-                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    context.startActivity(Intent.createChooser(intent, "Export diagnostic log"))
-                }
-            }) {
-                Icon(Icons.Filled.Share, contentDescription = "Export", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            IconButton(onClick = { exporter.launch("rezvan-diagnostics.json") }) {
+                Icon(Icons.Filled.Share, contentDescription = "Export diagnostic snapshot", tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 
@@ -266,17 +267,3 @@ fun AdvLiveDataCard(modifier: Modifier, value: String, label: String, color: Col
     }
 }
 
-private fun exportLogs(context: Context): File? {
-    return try {
-        val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-        val ts = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        val file = File(dir, "rezvan-diag-$ts-${BuildConfig.GIT_SHA}.txt")
-        file.writeText(
-            DiagLogger.entries.value.joinToString("\n") { it.formatted() }
-        )
-        file
-    } catch (e: Exception) {
-        Toast.makeText(context, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
-        null
-    }
-}

@@ -35,3 +35,14 @@ References: Android developer documentation for BluetoothLeScanner, ScanFilter, 
 ### Remaining Phase 08 gate work
 
 Validate actual Android callback, restart and radio behavior; measure representative API 26+ ARM64/ARMv7 devices and qualify approved energy/availability/thermal targets. Review monotonic tick/route/session aging, complete diagnostic export/localization, and harden any residual OEM-specific behavior from measured failures. Phase 08 remains IMPLEMENTING pending integration and qualification.
+
+
+## Increment 3 — adaptive networking and resource management
+
+- Android passes elapsedRealtime into Rust. Live routes age in elapsed seconds (120-second expiry, including sleep), independently of the existing logical replay-retention clock. Restored native routes are invalidated at JNI initialization; authenticated replay and durable custody state remain intact. No catch-up beacon flood is emitted. Ratchet age advances on the elapsed clock during runtime; the authenticated existing timestamp format reconstructs age on restore, rejecting future timestamps. Across reboot/process restart without a trusted clock, wall-clock age reconstruction remains a limitation. Wire deadlines and durable Room wall-time retry semantics are unchanged.
+- Local selection considers actual queued bytes, headroom, observed throughput/RSSI, battery and effective saver policy; no fallback to another transport after acceptance. Ordinary admission reserves four slots and 4096 bytes on each BLE/TCP queue. The in-flight head remains pinned, priority traffic is FIFO and bounded to four packets of at most 1024 bytes including receipts, and at most two urgent sends precede a waiting ordinary packet. Existing authenticated emergency abuse limits remain authoritative.
+- The durable Room pump batches at eight normally, two under pressure, and defers claims when all established links reach 75% byte occupancy. Existing bounded relay, TCP rate, BLE queue, discovery and ingress limits remain in force. Ingress rejection and deferred worker iterations are observable; neither is a delivery ACK.
+- Advanced Monitoring exports a versioned aggregate JSON document via the Android document picker. Exports include permissions, background/notification state, battery, thermal, radio occupancy and admissions, native route/session/journal/relay/emergency counts, and logging pressure. No raw log messages, peer identifiers, secrets, or message content are included in this export. Absent native/service data is null.
+- Thresholds are provisional local policy, not hardware-derived budgets. The code changes require CI review; device saturation, energy, thermal, reconnection, congestion and emergency latency qualification remain mandatory. Phase 08 stays IMPLEMENTING.
+
+References: Android SystemClock.elapsedRealtime and ActivityResultContracts.CreateDocument documentation.

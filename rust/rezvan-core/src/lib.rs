@@ -176,6 +176,7 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeInit(
         }
     }
 
+    engine.invalidate_live_routes();
     REGISTRY.insert(engine)
 }
 
@@ -273,6 +274,51 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeTick(
 
     let serialized = action::serialize_actions(&actions);
     vec_to_jbytearray(&mut env, &serialized).unwrap_or(std::ptr::null_mut())
+}
+
+/// Production clock source: Android elapsedRealtime includes device sleep.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeTickElapsed(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    elapsed_ms: jlong,
+) -> jbyteArray {
+    if elapsed_ms < 0 {
+        return std::ptr::null_mut();
+    }
+    let Some(actions) = with_engine(core_ptr, |engine| engine.tick_elapsed(elapsed_ms as u64)) else {
+        return std::ptr::null_mut();
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let serialized = action::serialize_actions(&actions);
+    vec_to_jbytearray(&mut env, &serialized).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeAdvanceElapsed(
+    _env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    elapsed_ms: jlong,
+) {
+    if elapsed_ms >= 0 {
+        with_engine(core_ptr, |engine| engine.advance_elapsed(elapsed_ms as u64));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeGetResourceSnapshot(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+) -> jbyteArray {
+    let Some(snapshot) = with_engine(core_ptr, |engine| engine.resource_snapshot()) else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &snapshot).unwrap_or(std::ptr::null_mut())
 }
 
 /// Return only buffered relay actions so Android can checkpoint before dispatch.
