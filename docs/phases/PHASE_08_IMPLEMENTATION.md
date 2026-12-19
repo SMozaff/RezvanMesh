@@ -46,3 +46,15 @@ Validate actual Android callback, restart and radio behavior; measure representa
 - Thresholds are provisional local policy, not hardware-derived budgets. The code changes require CI review; device saturation, energy, thermal, reconnection, congestion and emergency latency qualification remain mandatory. Phase 08 stays IMPLEMENTING.
 
 References: Android SystemClock.elapsedRealtime and ActivityResultContracts.CreateDocument documentation.
+
+
+## Increment 4 — integration and adaptive resource optimization
+
+- Correct the Rust formatting regression observed on PR #42 run 50427024747. The earlier merged commit did not have a successful Android build on that run.
+- Per-connection congestion combines packet and byte occupancy, measured local write rate, power policy and memory pressure, with hysteresis. Provisional saturation thresholds are 80% normal, 60% saver/slow drain, 45% critical memory; reopen below the threshold minus 10 percentage points. Hard queue capacities, emergency reservations and accepted packet ownership are unchanged.
+- The Room worker conditionally defers saturated next hops for three seconds without incrementing attempts or changing delivery status. Native relay candidate selection excludes fully saturated ready hops before choosing and marking attempts; channel sync skips blocked next hops, retaining emergency receipt scheduling. Snapshots can race with admission, so actual queue admission remains authoritative. Local acceptance and write completion never prove remote receipt.
+- Android trim callbacks and sampled managed-heap occupancy drive a hysteretic memory policy. Ingress reservations are atomic by bytes and items (8 MiB/128 normally, 2 MiB/32 constrained, 512 KiB/8 critical), with existing reservations retained across tightening. Memory pressure reduces new connection/discovery work, bulk admission and diagnostic ring retention without clearing accepted traffic, keys, Room or relay state. Channel synchronization clones only the selected snapshot, reducing transient allocations.
+- Diagnostic schema 2 exposes managed and native heap allocation, cumulative process CPU milliseconds, current ingress occupancy and limits, current-link packet/byte write completion and pressure, and sampled Room pending count. Counters are local process/link observations, not remote ACK, energy measurements, or global network utilization. No identifiers or payloads are exported.
+- Safety power and thermal gates are published before asynchronous radio reconciliation. Emergency policies cannot override the existing thermal/critical-battery restrictions. Timing and threshold choices are provisional; physical-device saturation, lifecycle, Doze, thermal and 72-hour reliability qualification remain mandatory.
+
+Phase 08 remains IMPLEMENTING until CI, review, and physical qualification gates are satisfied.

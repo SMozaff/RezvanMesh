@@ -111,6 +111,14 @@ interface MessageDao {
     suspend fun claimDirect(id: String, owner: String, previousAttempt: Int, nextAttempt: Int, now: Long, nextDue: Long): Int
 
     @Query("""
+        UPDATE messages SET nextAttemptAtMs = :nextDue
+        WHERE id = :id AND senderId = :owner AND deliveryManaged = 1 AND isOutgoing = 1
+        AND status IN (0, 1) AND remoteReceivedAtMs IS NULL
+        AND deliveryAttempts = :previousAttempt AND nextAttemptAtMs <= :now
+    """)
+    suspend fun deferDirect(id: String, owner: String, previousAttempt: Int, now: Long, nextDue: Long): Int
+
+    @Query("""
         UPDATE messages SET status = :status WHERE id = :id AND senderId = :owner
         AND deliveryManaged = 1 AND isOutgoing = 1 AND status IN (0, 1)
         AND deliveryAttempts = :attempt AND remoteReceivedAtMs IS NULL

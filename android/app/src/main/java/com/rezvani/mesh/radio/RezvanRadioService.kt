@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -155,7 +156,7 @@ class RezvanRadioService : Service() {
             return
         }
         try {
-            radioController = RadioControllerImpl(this)
+            radioController = RadioControllerImpl(this).also { it.applyMemoryPressure(memoryPressure) }
         } catch (failure: RuntimeException) {
             DiagLogger.err("SERVICE", "Radio controller initialization unavailable", failure)
             failStart("Radio initialization unavailable")
@@ -519,14 +520,68 @@ class RezvanRadioService : Service() {
         }
     }
 
+    private val pressurePolicy = MemoryPressurePolicy()
+    private val memoryLock = Any()
+    @Volatile private var memoryPressure = MemoryPressure.NORMAL
+    @Volatile private var lastTrimLevel = -1
+    @Volatile private var pendingDirect = -1
+    private val pressureChanges = java.util.concurrent.atomic.AtomicLong()
+    private val ingressBudget = IngressBudget()
+
+    private fun refreshMemoryPressure(hint: MemoryPressure? = null) = synchronized(memoryLock) {
+        if (isDestroyed.get()) return@synchronized
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (hint != null) pressurePolicy.hint(hint, now)
+        val runtime = Runtime.getRuntime()
+        val next = pressurePolicy.evaluate(runtime.totalMemory() - runtime.freeMemory(), runtime.maxMemory(), now)
+        if (next != memoryPressure) {
+            memoryPressure = next
+            pressureChanges.incrementAndGet()
+            ingressBudget.setPressure(next)
+            radioController?.applyMemoryPressure(next)
+            DiagLogger.setRingLimit(when (next) {
+                MemoryPressure.NORMAL -> 2000
+                MemoryPressure.CONSTRAINED -> 500
+                MemoryPressure.CRITICAL -> 100
+            })
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        lastTrimLevel = level
+        // UI_HIDDEN alone is not a memory-pressure signal.
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE ||
+                level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL until ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ->
+                refreshMemoryPressure(MemoryPressure.CRITICAL)
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW until ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ->
+                refreshMemoryPressure(MemoryPressure.CONSTRAINED)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        refreshMemoryPressure(MemoryPressure.CRITICAL)
+    }
+
     private fun startPeriodicTick() {
         tickJob = serviceScope.launch {
             var ticksSinceSave = 0
+            var nextMemorySample = 0L
             while (isActive && !isDestroyed.get()) {
                 delay(1000L)
                 if (enginePtr == 0L) continue
                 try {
                     applyPowerOverride()
+                    val elapsed = android.os.SystemClock.elapsedRealtime()
+                    if (elapsed >= nextMemorySample) {
+                        nextMemorySample = elapsed + 5_000L
+                        refreshMemoryPressure()
+                    }
                     withContext(Dispatchers.Main) { updateRuntimeStatus() }
                     val result = withContext(Dispatchers.IO) {
                         com.rezvani.mesh.MeshCore.nativeTickElapsed(enginePtr, android.os.SystemClock.elapsedRealtime())
@@ -539,8 +594,9 @@ class RezvanRadioService : Service() {
                     // updated retry counters and signing sequence before radio dispatch.
                     val regularAllowed = (radioController?.deliveryBatchLimit() ?: 0) > 0
                     if (!regularAllowed) congestionDeferred.incrementAndGet()
+                    val blocked = radioController?.congestedNextHops() ?: ByteArray(0)
                     val relayResult = withContext(Dispatchers.IO) {
-                        com.rezvani.mesh.MeshCore.nativeDrainRelayQueueAdaptive(enginePtr, regularAllowed)
+                        com.rezvani.mesh.MeshCore.nativeDrainRelayQueueWithBackpressure(enginePtr, regularAllowed, blocked)
                     }
                     if (relayResult != null && withContext(Dispatchers.IO) { saveEngineState() }) {
                         radioController?.let { ActionDispatcher.dispatch(relayResult, it) }
@@ -576,11 +632,17 @@ class RezvanRadioService : Service() {
             var ownerSeen: String? = null
             var lastClamp = 0L
             var lastRetention = 0L
+            var nextCountSample = 0L
             while (isActive && !isDestroyed.get()) {
                 try {
                     val owner = ownNodeId?.joinToString("") { "%02x".format(it) }
                     if (enginePtr != 0L && owner != null && MessageRepository.isNodeId(owner)) {
                         val now = System.currentTimeMillis()
+                        val elapsed = android.os.SystemClock.elapsedRealtime()
+                        if (ownerSeen != owner || elapsed >= nextCountSample) {
+                            pendingDirect = deliveryRepo.pendingDirectCount(owner)
+                            nextCountSample = elapsed + 10_000L
+                        }
                         if (ownerSeen != owner || now < lastClamp || now - lastClamp >= 60_000L) {
                             deliveryRepo.clampDirectDue(owner, now + 300_000L)
                             ownerSeen = owner
@@ -611,6 +673,22 @@ class RezvanRadioService : Service() {
                             if (radioController?.deliveryBatchLimit() == 0) {
                                 congestionDeferred.incrementAndGet()
                                 break
+                            }
+                            val candidatePeer = row.recipientNodeId.orEmpty()
+                            if (MessageRepository.isNodeId(candidatePeer) && candidatePeer != owner) {
+                                val candidate = ByteArray(8) { candidatePeer.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+                                val ptr = enginePtr
+                                if (ptr != 0L) {
+                                    com.rezvani.mesh.MeshCore.nativeAdvanceElapsed(ptr, android.os.SystemClock.elapsedRealtime())
+                                    val hop = com.rezvani.mesh.MeshCore.nativeReliableNextHop(ptr, candidate)
+                                    if (hop != null && radioController?.isTargetCongested(
+                                            hop.joinToString("") { "%02x".format(it) }) == true) {
+                                        val deferredAt = System.currentTimeMillis()
+                                        if (deliveryRepo.deferDirect(row, owner, deferredAt, deferredAt + 3_000L))
+                                            congestionDeferred.incrementAndGet()
+                                        continue
+                                    }
+                                }
                             }
                             val attemptAt = System.currentTimeMillis()
                             val backoff = DeliveryRetryPolicy.backoffMs(row.deliveryAttempts)
@@ -728,13 +806,17 @@ class RezvanRadioService : Service() {
 
     fun snapshotResourceCounters(): Map<String, Long> = mapOf(
         "ingress_rejected" to ingressRejected.get(),
-        "ingress_available_slots" to ingressSlots.availablePermits().toLong(),
+        "heap_used_bytes" to (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()),
+        "heap_max_bytes" to Runtime.getRuntime().maxMemory(),
+        "memory_pressure" to memoryPressure.ordinal.toLong(),
+        "memory_pressure_changes" to pressureChanges.get(),
+        "last_trim_level" to lastTrimLevel.toLong(),
         "congestion_deferred" to congestionDeferred.get(),
         "power_state" to currentPower.toLong(),
         "thermal_status" to lastThermal.toLong()
-    ) + (radioController?.snapshotCounters() ?: emptyMap())
-
-    private val ingressSlots = java.util.concurrent.Semaphore(128)
+    ) + ingressBudget.snapshot() +
+        (if (pendingDirect >= 0) mapOf("room_pending_direct" to pendingDirect.toLong()) else emptyMap()) +
+        (radioController?.snapshotCounters() ?: emptyMap())
 
     internal fun wifiLinkProof(transcript: ByteArray): ByteArray? =
         com.rezvani.mesh.MeshCore.nativeWifiLinkProof(enginePtr, transcript)
@@ -743,7 +825,7 @@ class RezvanRadioService : Service() {
         com.rezvani.mesh.MeshCore.nativeVerifyWifiLink(enginePtr, transcript, proof)
 
     fun onPacketReceived(data: ByteArray, rssi: Int) {
-        if (enginePtr == 0L || isDestroyed.get() || data.size !in 1..65535 || !ingressSlots.tryAcquire()) {
+        if (enginePtr == 0L || isDestroyed.get() || data.size !in 1..65535 || !ingressBudget.acquire(data.size)) {
             ingressRejected.incrementAndGet()
             return
         }
@@ -773,7 +855,7 @@ class RezvanRadioService : Service() {
             } catch (e: Exception) {
                 DiagLogger.err("SERVICE", "Packet error: ${e.message}", e)
             }
-        }.invokeOnCompletion { ingressSlots.release() }
+        }.invokeOnCompletion { ingressBudget.release(data.size) }
     }
 
     /** Read the pinned signing key and any blocked key-change indication. */

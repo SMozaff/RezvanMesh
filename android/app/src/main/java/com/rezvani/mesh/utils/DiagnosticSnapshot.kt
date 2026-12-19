@@ -19,9 +19,17 @@ internal object DiagnosticSnapshot {
         }.getOrNull()
         val access = MeshRuntime.inspect(context)
         return JSONObject().apply {
-            put("schema_version", 1)
+            put("schema_version", 2)
             put("build_sha", BuildConfig.GIT_SHA)
             put("android_api", Build.VERSION.SDK_INT)
+            val runtime = Runtime.getRuntime()
+            put("process_resources", JSONObject().apply {
+                put("elapsed_realtime_ms", android.os.SystemClock.elapsedRealtime())
+                put("process_cpu_ms", android.os.Process.getElapsedCpuTime())
+                put("managed_heap_used_bytes", runtime.totalMemory() - runtime.freeMemory())
+                put("managed_heap_limit_bytes", runtime.maxMemory())
+                put("native_heap_allocated_bytes", android.os.Debug.getNativeHeapAllocatedSize())
+            })
             put("service_connected", service != null)
             put("runtime_state", MeshRuntime.status.value.state.name)
             put("access", JSONObject().apply {
