@@ -64,6 +64,7 @@ object MeshCore {
     @JvmStatic external fun nativeGetResourceSnapshot(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeAdvanceElapsed(corePtr: Long, elapsedMs: Long)
     @JvmStatic external fun nativeDrainRelayQueue(corePtr: Long): ByteArray?
+    @JvmStatic external fun nativeDrainRelayQueueAdaptive(corePtr: Long, regularAllowed: Boolean): ByteArray?
     @JvmStatic external fun nativePeekRoomEvent(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeConfirmRoomEvent(corePtr: Long, ack: Boolean, peer: ByteArray, id: ByteArray, accepted: Boolean): ByteArray?
     @JvmStatic external fun nativeSendMessage(corePtr: Long, recipientId: ByteArray, plaintext: ByteArray, messageType: Int): ByteArray?

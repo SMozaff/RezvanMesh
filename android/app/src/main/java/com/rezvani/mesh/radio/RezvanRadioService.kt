@@ -537,8 +537,10 @@ class RezvanRadioService : Service() {
 
                     // Relay retries have their own bounded batch. Persist the
                     // updated retry counters and signing sequence before radio dispatch.
+                    val regularAllowed = (radioController?.deliveryBatchLimit() ?: 0) > 0
+                    if (!regularAllowed) congestionDeferred.incrementAndGet()
                     val relayResult = withContext(Dispatchers.IO) {
-                        com.rezvani.mesh.MeshCore.nativeDrainRelayQueue(enginePtr)
+                        com.rezvani.mesh.MeshCore.nativeDrainRelayQueueAdaptive(enginePtr, regularAllowed)
                     }
                     if (relayResult != null && withContext(Dispatchers.IO) { saveEngineState() }) {
                         radioController?.let { ActionDispatcher.dispatch(relayResult, it) }
@@ -606,6 +608,10 @@ class RezvanRadioService : Service() {
                             ensureActive()
                             if (isDestroyed.get() || currentPower == MeshPowerPolicy.DEAD || radioController?.canAttemptDelivery() != true ||
                                 ownNodeId?.joinToString("") { "%02x".format(it) } != owner) break
+                            if (radioController?.deliveryBatchLimit() == 0) {
+                                congestionDeferred.incrementAndGet()
+                                break
+                            }
                             val attemptAt = System.currentTimeMillis()
                             val backoff = DeliveryRetryPolicy.backoffMs(row.deliveryAttempts)
                             val attempt = deliveryRepo.claimDirect(row, owner, attemptAt, attemptAt + backoff) ?: continue

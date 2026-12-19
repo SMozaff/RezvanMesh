@@ -287,7 +287,8 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeTickElapsed(
     if elapsed_ms < 0 {
         return std::ptr::null_mut();
     }
-    let Some(actions) = with_engine(core_ptr, |engine| engine.tick_elapsed(elapsed_ms as u64)) else {
+    let Some(actions) = with_engine(core_ptr, |engine| engine.tick_elapsed(elapsed_ms as u64))
+    else {
         return std::ptr::null_mut();
     };
     if actions.is_empty() {
@@ -332,6 +333,32 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDrainRelayQueue(
         let mut actions = engine.drain_relay_queue();
         actions.extend(engine.drain_channel_sync());
         actions.extend(engine.drain_emergency_receipts());
+        actions
+    }) else {
+        return std::ptr::null_mut();
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+    vec_to_jbytearray(&mut env, &action::serialize_actions(&actions))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// During severe local congestion, keep durable regular entries untouched
+/// while still allowing the emergency receipt scheduler to use reserved space.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDrainRelayQueueAdaptive(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    regular_allowed: jboolean,
+) -> jbyteArray {
+    let Some(actions) = with_engine(core_ptr, |engine| {
+        let mut actions = engine.drain_emergency_receipts();
+        if regular_allowed != 0 {
+            actions.extend(engine.drain_relay_queue());
+            actions.extend(engine.drain_channel_sync());
+        }
         actions
     }) else {
         return std::ptr::null_mut();

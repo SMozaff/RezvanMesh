@@ -850,7 +850,11 @@ impl SessionManager {
         let mut revoked_peers: Vec<_> = self.revoked_peers.iter().copied().collect();
         revoked_peers.sort();
         let checkpoint = now_ms();
-        let mut session_age_ms: Vec<_> = self.session_age_ms.iter().map(|(p, a)| (*p, *a)).collect();
+        let mut session_age_ms: Vec<_> = self
+            .session_age_ms
+            .iter()
+            .map(|(p, a)| (*p, *a))
+            .collect();
         session_age_ms.sort_by_key(|(peer, _)| *peer);
         Ok(PersistedSessionState {
             age_checkpoint_ms: (!session_age_ms.is_empty()).then_some(checkpoint),
