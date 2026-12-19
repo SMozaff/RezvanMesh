@@ -57,6 +57,15 @@ class MainActivity : ComponentActivity() {
     private val isServiceBound: MutableState<Boolean> = mutableStateOf(false)
 
     private var serviceStarted = false
+    private var activityResumed = false
+    private val userStopped = mutableStateOf(false)
+    private val servicePrefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (key == RezvanRadioService.KEY_USER_STOPPED) {
+            userStopped.value = prefs.getBoolean(key, false)
+            if (userStopped.value) releaseRadioBinding()
+            else recheckAndStart()
+        }
+    }
 
     /**
      * Whether `bindService` actually succeeded for [serviceConnection].
@@ -172,14 +181,22 @@ class MainActivity : ComponentActivity() {
             MeshServiceConnection.onServiceDisconnected()
             boundService = null
             isServiceBound.value = false
-            // An unexpected disconnect means the service process died (crash,
-            // low-memory kill). The system will NOT re-deliver this callback
-            // for a service that is still alive, so treat it the same as a bind
-            // failure and allow a restart -- otherwise `serviceStarted` stays
-            // true forever and the mesh silently never comes back up.
-            serviceStarted = false
-            DiagLogger.log(this@MainActivity, "Radio service disconnected unexpectedly; will restart")
+            // Release the old connection before a bounded foreground retry.
+            // A user stop or a backgrounded Activity must not start the service.
+            releaseRadioBinding()
+            DiagLogger.log(this@MainActivity, "Radio service disconnected; recovery requires allowed foreground start")
+            lifecycleScope.launch {
+                kotlinx.coroutines.delay(1_000L)
+                recheckAndStart()
+            }
+        }
+        override fun onBindingDied(name: ComponentName?) {
+            MeshServiceConnection.onServiceDisconnected()
+            releaseRadioBinding()
             recheckAndStart()
+        }
+        override fun onNullBinding(name: ComponentName?) {
+            releaseRadioBinding()
         }
     }
 
@@ -190,6 +207,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val servicePrefs = getSharedPreferences(RezvanRadioService.SERVICE_PREFS, Context.MODE_PRIVATE)
+        userStopped.value = servicePrefs.getBoolean(RezvanRadioService.KEY_USER_STOPPED, false)
+        servicePrefs.registerOnSharedPreferenceChangeListener(servicePrefsListener)
 
         DiagLogger.log(this, "Manufacturer: ${Build.MANUFACTURER}, Model: ${Build.MODEL}")
         if (Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true))
@@ -205,7 +225,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val prefs = getSharedPreferences("rezvan_settings", Context.MODE_PRIVATE)
-        val powerOverride = prefs.getString("power_override", null)?.let { PowerState.valueOf(it) }
+        val powerOverride = prefs.getString("power_override", null)?.let { runCatching { PowerState.valueOf(it) }.getOrNull() }
         if (powerOverride != null) PowerProfileManager.applyPowerState(this, powerOverride)
 
         // Register BT state receiver so the gate reacts immediately to BT toggle.
@@ -272,6 +292,19 @@ class MainActivity : ComponentActivity() {
                         )
                     } else if (!onboardingComplete) {
                         OnboardingScreen(onEnterMesh = { mainViewModel.setOnboardingComplete(true) })
+                    } else if (userStopped.value) {
+                        Column(
+                            Modifier.fillMaxSize().padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text("Mesh stopped", style = MaterialTheme.typography.headlineSmall)
+                            Text("Networking stays stopped until you explicitly start it.")
+                            Button(onClick = {
+                                getSharedPreferences(RezvanRadioService.SERVICE_PREFS, Context.MODE_PRIVATE)
+                                    .edit().putBoolean(RezvanRadioService.KEY_USER_STOPPED, false).apply()
+                            }) { Text("Start mesh") }
+                        }
                     } else {
                         MainScreenWithBottomNav()
                     }
@@ -282,7 +315,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         recheckAndStart()
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        super.onPause()
     }
 
     @Composable
@@ -398,7 +437,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun tryStartRadioService() {
-        if (serviceStarted) return
+        if (!activityResumed || userStopped.value || serviceStarted || bindRequested) return
         if (isServiceBound.value) return
         val seed = try {
             IdentityBackupHelper.loadSeed(this) ?: run {
@@ -422,7 +461,9 @@ class MainActivity : ComponentActivity() {
             // bindService, so onDestroy can always pair an unbindService with a
             // bindService. Android throws IllegalArgumentException if you
             // unbind a connection that was never bound.
-            bindRequested = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+            // A binding observes the started service; it must not keep a
+            // user-stopped service alive or create one in the background.
+            bindRequested = bindService(intent, serviceConnection, 0)
             if (!bindRequested) {
                 serviceStarted = false
                 DiagLogger.log(this, "bindService returned false")
@@ -522,33 +563,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        try { unregisterReceiver(btStateReceiver) } catch (_: Exception) {}
-
-        // Release the service binding. Without this the Activity's connection
-        // stays registered with the system: on a configuration change (rotation,
-        // theme/locale switch) the old Activity leaks, and because the leaked
-        // instance still holds `serviceStarted = true`, the new Activity's
-        // tryStartRadioService() returns early and the UI shows a bound service
-        // that is actually serving a dead Activity's callbacks.
-        //
-        // Guarded by `bindRequested` because Android throws
-        // IllegalArgumentException when unbinding a connection that was never
-        // bound -- which is the normal case if the service failed to start.
+    private fun releaseRadioBinding() {
         if (bindRequested) {
-            try {
-                unbindService(serviceConnection)
-            } catch (e: IllegalArgumentException) {
-                Log.w(TAG, "unbindService failed (never bound?)", e)
-            } catch (e: Exception) {
-                Log.w(TAG, "unbindService failed", e)
-            }
+            runCatching { unbindService(serviceConnection) }
             bindRequested = false
         }
         boundService = null
         isServiceBound.value = false
         serviceStarted = false
+    }
+
+    override fun onDestroy() {
+        activityResumed = false
+        getSharedPreferences(RezvanRadioService.SERVICE_PREFS, Context.MODE_PRIVATE)
+            .unregisterOnSharedPreferenceChangeListener(servicePrefsListener)
+        try { unregisterReceiver(btStateReceiver) } catch (_: Exception) {}
+        releaseRadioBinding()
+        super.onDestroy()
     }
 
     companion object { private const val TAG = "MainActivity" }

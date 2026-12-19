@@ -70,8 +70,22 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private val scanHandler = Handler(Looper.getMainLooper())
 
     private val isAdvertising = AtomicBoolean(false)
-    private var advertisingSet: AdvertisingSet? = null
+    // All discovery scheduling is serialized on the main looper.
     private var pendingAdvertiseData: ByteArray? = null
+    private var activeAdvData: ByteArray? = null
+    private var activeAdvTier = -1
+    private var activeAdvCallback: AdvertiseCallback? = null
+    private var nextAdvAttempt = 0L
+    private var nextScanAttempt = 0L
+    private var activeScanTier = -1
+    private var scanRequested = false
+    private var requestedScanTier = 2
+    @Volatile private var discoveryDestroyed = false
+    private var scanTier = -1
+    private var advertiseTier = -1
+    @Volatile private var allowWifiDiscovery = false
+    private val scanReconcile = Runnable { reconcileScan() }
+    private val advReconcile = Runnable { reconcileAdvertising() }
 
     private var ownNodeId: ByteArray? = null
 
@@ -86,6 +100,9 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private val heartbeatHandler = Handler(Looper.getMainLooper())
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
+            if (discoveryDestroyed) return
+            reconcileScan()
+            reconcileAdvertising()
             DiagLogger.ble(
                 "heartbeat",
                 "scan" to isScanning.get().toString(),
@@ -104,7 +121,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             MeshServiceConnection.signalStrength.value = bestRssi?.let { "$it dBm" } ?: "--"
             if (wifiRequested && !wifiDestroyed.get()) {
                 refreshWifiConnectionInfo()
-                if (wifiGroupOwnerAddress == null) startWifiDirectDiscovery()
+                if (allowWifiDiscovery && wifiGroupOwnerAddress == null) startWifiDirectDiscovery()
             }
             heartbeatHandler.postDelayed(this, 10_000L)
         }
@@ -146,26 +163,32 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     private val btStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
-                val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                if (state == BluetoothAdapter.STATE_ON && hasConnectPermission()) {
-                    DiagLogger.ble("Bluetooth re-enabled, restarting GATT server")
-                    startGattServerIfPermitted()
-                    bleScanner = bluetoothAdapter?.bluetoothLeScanner
-                    bleAdvertiser = bluetoothAdapter?.bluetoothLeAdvertiser
-                    if (isScanning.get()) {
-                        // Resume whatever duty cycle was active before BT
-                        // was disabled, instead of resetting to a hardcoded
-                        // continuous scan -- startBleScan now genuinely
-                        // honors these parameters (see its docs), so
-                        // silently discarding the current power state's
-                        // interval/window here would undo that.
-                        isScanning.set(false) // let startBleScan's "already scanning" guard not short-circuit this restart
-                        startBleScan(currentScanIntervalMs, currentScanWindowMs)
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED || discoveryDestroyed) return
+            val state = runCatching { bluetoothAdapter?.state }.getOrNull() ?: return
+            when (state) {
+                BluetoothAdapter.STATE_ON -> {
+                    bleScanner = runCatching { bluetoothAdapter?.bluetoothLeScanner }.getOrNull()
+                    bleAdvertiser = runCatching { bluetoothAdapter?.bluetoothLeAdvertiser }.getOrNull()
+                    gattServerStartAttempted = false
+                    reconcileScan()
+                    reconcileAdvertising()
+                }
+                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                    scanHandler.removeCallbacks(scanReconcile)
+                    scanHandler.removeCallbacks(advReconcile)
+                    endRadioScan()
+                    endAdvertising()
+                    synchronized(bleLinkLock) {
+                        bleGattMap.keys.toList().forEach { disconnectPeer(it) }
+                        pendingPacketsByMac.clear()
+                        bleConnectAttempts.clear()
                     }
-                    if (isAdvertising.get() && pendingAdvertiseData != null) {
-                        startLegacyAdvertising(pendingAdvertiseData!!)
-                    }
+                    runCatching { gattServer?.close() }
+                    gattServer = null
+                    gattServerStartAttempted = false
+                    gattReassembler.clear()
+                    bleScanner = null
+                    bleAdvertiser = null
                 }
             }
         }
@@ -231,134 +254,106 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         // GATT server is deferred to startBleScan or tick – avoids Samsung null-parameter crash
     }
 
-    /**
-     * Bug fix: this function used to accept `intervalMs`/`windowMs` and
-     * then completely ignore both, always running a single continuous
-     * `SCAN_MODE_LOW_LATENCY` scan regardless of what was requested. The
-     * Rust power-state machine (`rezvan-core::power::get_scan_params`)
-     * computes real per-power-state interval/window pairs (e.g. Active:
-     * 1000/250ms, Balanced: 5000/250ms, PowerSaver: 30000/100ms, Minimal:
-     * 120000/50ms) and correctly dispatches them here via
-     * `Action::UpdateScanInterval` -> `ActionDispatcher` -> this function
-     * (see engine.rs's `tick()` and ActionDispatcher.kt's action type
-     * 0x04) -- but this function threw them away, so the phone always
-     * scanned like it was in the most aggressive power state, regardless
-     * of battery level. This is very likely a real contributor to reports
-     * of excess battery drain and to peer discovery not "hopping" between
-     * active/idle the way the power-state design intends.
-     *
-     * Android's public `BluetoothLeScanner`/`ScanSettings` API has no
-     * direct interval/window knob (only the coarse `ScanMode` enum:
-     * LOW_POWER/BALANCED/LOW_LATENCY/OPPORTUNISTIC) -- so real duty-cycling
-     * is implemented here at the app level: scan continuously for
-     * `windowMs`, then stop and idle for the remainder of `intervalMs`,
-     * repeat. This is the standard approach recommended for apps needing
-     * power-aware BLE scanning beyond what `ScanMode` alone provides.
-     */
+    /** Android coarse scan modes avoid repeatedly registering tiny scan windows.
+     * The requested interval/window is translated to a conservative mode, not
+     * reported as a measured controller duty cycle. */
     override fun startBleScan(intervalMs: Long, windowMs: Long) {
-        if (!hasScanPermission() || !hasConnectPermission()) {
-            DiagLogger.ble("startBleScan ABORT: missing BLUETOOTH_SCAN permission")
-            return
-        }
-        if (runCatching { bluetoothAdapter?.isEnabled != true }.getOrDefault(true)) {
-            DiagLogger.ble("startBleScan ABORT: BT disabled or null adapter")
-            return
-        }
-        if (bleScanner == null) {
-            DiagLogger.ble("startBleScan ABORT: scanner is null")
-            return
-        }
-        // Retry GATT server if it failed earlier (safe context now)
-        if (gattServer == null && !gattServerStartAttempted) {
-            startGattServerIfPermitted()
-        }
-        if (isScanning.get()) {
-            // Already running a duty cycle -- update its parameters in
-            // place for the next cycle rather than starting a second,
-            // overlapping one. Restarting immediately with the new
-            // parameters keeps behavior responsive to power-state changes
-            // instead of waiting out however much of the old cycle
-            // remains.
-            currentScanIntervalMs = intervalMs
-            currentScanWindowMs = windowMs
-            DiagLogger.ble("startBleScan: already scanning, updated duty cycle", "interval" to intervalMs.toString(), "window" to windowMs.toString())
-            return
-        }
-        isScanning.set(true)
-        currentScanIntervalMs = intervalMs
-        currentScanWindowMs = windowMs
-
-        DiagLogger.ble("BLE scan starting -- duty cycle", "interval" to intervalMs.toString(), "window" to windowMs.toString())
-        scanHandler.removeCallbacksAndMessages(null)
-        scanHandler.post(scanDutyCycleRunnable)
-    }
-
-    private var currentScanIntervalMs: Long = 1000
-    private var currentScanWindowMs: Long = 1000
-
-    /**
-     * A window <= 0 or >= interval means "scan continuously" (matches the
-     * old always-on behavior, and covers PowerState::Emergency/Active-like
-     * cases where the caller wants no idle gap at all). Otherwise: start
-     * the radio scan, run it for `currentScanWindowMs`, stop it, wait out
-     * the remaining `currentScanIntervalMs - currentScanWindowMs`, repeat.
-     */
-    private val scanDutyCycleRunnable: Runnable = object : Runnable {
-        override fun run() {
-            if (!isScanning.get()) return // stopBleScan() was called mid-cycle
-
-            val window = currentScanWindowMs
-            val interval = currentScanIntervalMs
-            val continuous = window <= 0 || window >= interval
-
-            beginRadioScan()
-
-            if (continuous) {
-                // No duty-cycling requested for this power state -- just
-                // keep the radio scan running; nothing more to schedule.
-                return
+        if (discoveryDestroyed) return
+        scanHandler.post {
+            if (discoveryDestroyed) return@post
+            scanRequested = true
+            requestedScanTier = when {
+                intervalMs <= 0 || windowMs >= intervalMs -> 2
+                windowMs <= 0 || intervalMs >= 10_000 -> 0
+                else -> 1
             }
-
-            scanHandler.postDelayed({
-                if (!isScanning.get()) return@postDelayed
-                endRadioScan()
-                val idleMs = (interval - window).coerceAtLeast(0)
-                scanHandler.postDelayed(scanDutyCycleRunnable, idleMs)
-            }, window)
+            reconcileScan()
         }
     }
 
-    private fun beginRadioScan() {
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .setReportDelay(0)
-            .build()
+    fun applyPowerPolicy(state: Int) {
+        if (discoveryDestroyed) return
+        scanHandler.post {
+            if (discoveryDestroyed) return@post
+            scanTier = MeshPowerPolicy.scanTier(state)
+            advertiseTier = MeshPowerPolicy.advertiseTier(state)
+            scanRequested = true
+            val wasWifiAllowed = allowWifiDiscovery
+            allowWifiDiscovery = MeshPowerPolicy.wifiDiscovery(state)
+            if (!allowWifiDiscovery && wasWifiAllowed) {
+                // Stop discovering new groups; leave authenticated active links intact.
+                runCatching { wifiP2pChannel?.let { wifiP2pManager?.stopPeerDiscovery(it, null) } }
+            } else if (allowWifiDiscovery && !wasWifiAllowed && wifiRequested) {
+                startWifiDirectDiscovery()
+            }
+            if (advertiseTier < 0) pendingAdvertiseData = null
+            reconcileScan()
+            reconcileAdvertising()
+        }
+    }
+
+    private fun reconcileScan() {
+        scanHandler.removeCallbacks(scanReconcile)
+        val tier = minOf(scanTier, requestedScanTier)
+        if (discoveryDestroyed || !scanRequested || tier < 0 ||
+            !hasScanPermission() || !hasConnectPermission() ||
+            !runCatching { bluetoothAdapter?.isEnabled == true }.getOrDefault(false)) {
+            endRadioScan()
+            return
+        }
+        if (isScanning.get() && activeScanTier == tier) return
+        if (isScanning.get()) endRadioScan()
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < nextScanAttempt) {
+            scanHandler.postDelayed(scanReconcile, nextScanAttempt - now)
+            return
+        }
+        // At most one new registration per 15s, including failure/reconfiguration.
+        nextScanAttempt = now + 15_000L
+        bleScanner = runCatching { bluetoothAdapter?.bluetoothLeScanner }.getOrNull()
+        if (gattServer == null) startGattServerIfPermitted()
+        val scanner = bleScanner
+        if (scanner == null) {
+            scanHandler.postDelayed(scanReconcile, 30_000L)
+            return
+        }
+        val mode = when (tier) {
+            2 -> ScanSettings.SCAN_MODE_LOW_LATENCY
+            1 -> ScanSettings.SCAN_MODE_BALANCED
+            else -> ScanSettings.SCAN_MODE_LOW_POWER
+        }
         try {
-            bleScanner?.startScan(null, settings, scanCallback)
-        } catch (e: SecurityException) {
-            DiagLogger.err("BLE", "Scan start failed: permission missing", e)
+            val settings = ScanSettings.Builder().setScanMode(mode).setReportDelay(0).build()
+            // Match the mesh manufacturer ID, regardless of beacon payload.
+            val filter = ScanFilter.Builder().setManufacturerData(MANUFACTURER_ID, byteArrayOf()).build()
+            scanner.startScan(listOf(filter), settings, scanCallback)
+            activeScanTier = tier
+            isScanning.set(true)
+        } catch (failure: RuntimeException) {
             isScanning.set(false)
+            activeScanTier = -1
+            nextScanAttempt = now + 30_000L
+            scanHandler.postDelayed(scanReconcile, 30_000L)
+            DiagLogger.err("BLE", "Scan registration unavailable", failure)
         }
     }
 
     private fun endRadioScan() {
-        try { bleScanner?.stopScan(scanCallback) } catch (t: Throwable) {
-            DiagLogger.ble("endRadioScan (duty-cycle pause) threw: ${t.message}")
-        }
+        if (isScanning.getAndSet(false)) runCatching { bleScanner?.stopScan(scanCallback) }
+        activeScanTier = -1
     }
 
     override fun stopBleScan() {
-        if (!isScanning.get()) return
-        isScanning.set(false)
-        scanHandler.removeCallbacksAndMessages(null)
-        try { bleScanner?.stopScan(scanCallback) } catch (t: Throwable) {
-            DiagLogger.ble("stopBleScan threw: ${t.message}")
+        scanHandler.post {
+            scanRequested = false
+            scanHandler.removeCallbacks(scanReconcile)
+            endRadioScan()
         }
-        DiagLogger.ble("BLE scan stopped")
     }
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (discoveryDestroyed || !isScanning.get()) return
             rxScanAll.incrementAndGet()
 
             val scanRecord = result.scanRecord ?: return
@@ -429,84 +424,115 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
 
         override fun onScanFailed(errorCode: Int) {
-            DiagLogger.ble("BLE scan FAILED", "code" to errorCode.toString())
+            scanHandler.post {
+                if (discoveryDestroyed || !scanRequested || !isScanning.get()) return@post
+                endRadioScan()
+                nextScanAttempt = android.os.SystemClock.elapsedRealtime() + 30_000L
+                scanHandler.removeCallbacks(scanReconcile)
+                scanHandler.postDelayed(scanReconcile, 30_000L)
+                DiagLogger.ble("BLE scan failed; bounded retry code=$errorCode")
+            }
         }
     }
 
     override fun startBleAdvertising(adData: ByteArray, intervalMs: Int) {
-        if (!hasAdvertisePermission() || !hasConnectPermission()) {
-            DiagLogger.ble("startBleAdvertising ABORT: missing BLUETOOTH_ADVERTISE permission")
-            return
+        if (discoveryDestroyed || adData.size != 24) return
+        val copy = adData.copyOf()
+        scanHandler.post {
+            if (discoveryDestroyed || advertiseTier < 0) return@post
+            pendingAdvertiseData = copy
+            reconcileAdvertising()
         }
-        if (bluetoothAdapter?.isEnabled != true) {
-            DiagLogger.ble("startBleAdvertising ABORT: BT disabled")
-            return
-        }
-        if (bleAdvertiser == null) {
-            // MIUI/Xiaomi and some OEMs return null for the advertiser at early
-            // startup. Re-fetch it lazily here instead of giving up permanently.
-            bleAdvertiser = bluetoothAdapter?.bluetoothLeAdvertiser
-            DiagLogger.ble("startBleAdvertising: advertiser was null, re-fetched",
-                "nowNull" to (bleAdvertiser == null).toString(),
-                "multiAdvSupported" to (bluetoothAdapter?.isMultipleAdvertisementSupported ?: false).toString())
-        }
-        if (bleAdvertiser == null) {
-            DiagLogger.ble("startBleAdvertising ABORT: advertiser still null after re-fetch")
-            return
-        }
-        if (isAdvertising.get()) return
-
-        pendingAdvertiseData = adData
-        startLegacyAdvertising(adData)
     }
 
-    private fun startLegacyAdvertising(adData: ByteArray) {
-        // Legacy BLE budget: 31 - 3 (flags) - 4 (mfr envelope) = 24 bytes.
-        val truncated = if (adData.size > 24) adData.copyOf(24) else adData
-        DiagLogger.ble("Legacy adv starting",
-            "payload" to truncated.size.toString(),
-            "dropped" to (adData.size - truncated.size).toString())
-
+    private fun reconcileAdvertising() {
+        scanHandler.removeCallbacks(advReconcile)
+        val payload = pendingAdvertiseData
+        if (discoveryDestroyed || advertiseTier < 0 || payload == null ||
+            !hasAdvertisePermission() || !hasConnectPermission() ||
+            !runCatching { bluetoothAdapter?.isEnabled == true }.getOrDefault(false)) {
+            endAdvertising()
+            return
+        }
+        if (activeAdvCallback != null && activeAdvTier == advertiseTier &&
+            activeAdvData?.contentEquals(payload) == true) return
+        // Immediately downgrade/stop the old mode rather than retaining it during backoff.
+        if (activeAdvCallback != null && activeAdvTier != advertiseTier) endAdvertising()
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < nextAdvAttempt) {
+            scanHandler.postDelayed(advReconcile, nextAdvAttempt - now)
+            return
+        }
+        endAdvertising()
+        nextAdvAttempt = now + 5_000L
+        bleAdvertiser = runCatching { bluetoothAdapter?.bluetoothLeAdvertiser }.getOrNull()
+        val advertiser = bleAdvertiser
+        if (advertiser == null) {
+            nextAdvAttempt = now + 30_000L
+            scanHandler.postDelayed(advReconcile, 30_000L)
+            return
+        }
+        val tier = advertiseTier
+        val callback = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+                scanHandler.post {
+                    if (activeAdvCallback !== this || discoveryDestroyed) {
+                        runCatching { advertiser.stopAdvertising(this) }
+                        return@post
+                    }
+                    isAdvertising.set(true)
+                    txStarts.incrementAndGet()
+                }
+            }
+            override fun onStartFailure(errorCode: Int) {
+                scanHandler.post {
+                    if (activeAdvCallback !== this || discoveryDestroyed) return@post
+                    endAdvertising()
+                    nextAdvAttempt = android.os.SystemClock.elapsedRealtime() + 30_000L
+                    scanHandler.removeCallbacks(advReconcile)
+                    scanHandler.postDelayed(advReconcile, 30_000L)
+                    DiagLogger.ble("BLE advertising failed; bounded retry code=$errorCode")
+                }
+            }
+        }
+        activeAdvCallback = callback
+        activeAdvData = payload
+        activeAdvTier = tier
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setAdvertiseMode(when (tier) {
+                2 -> AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
+                1 -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
+                else -> AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
+            })
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .setConnectable(true)
             .build()
-
-        val data = AdvertiseData.Builder()
-            .setIncludeDeviceName(false)
-            .addManufacturerData(MANUFACTURER_ID, truncated)
-            .build()
-
+        val data = AdvertiseData.Builder().setIncludeDeviceName(false)
+            .addManufacturerData(MANUFACTURER_ID, payload).build()
         try {
-            bleAdvertiser?.startAdvertising(settings, data, legacyAdvertiseCallback)
-        } catch (t: Throwable) {
-            DiagLogger.ble("Legacy startAdvertising threw: ${t.message}")
-            // Retry is handled by the periodic tick loop – no extra scheduling
+            advertiser.startAdvertising(settings, data, callback)
+        } catch (failure: RuntimeException) {
+            endAdvertising()
+            nextAdvAttempt = now + 30_000L
+            scanHandler.postDelayed(advReconcile, 30_000L)
+            DiagLogger.err("BLE", "Advertising registration unavailable", failure)
         }
+    }
+
+    private fun endAdvertising() {
+        val callback = activeAdvCallback
+        activeAdvCallback = null
+        activeAdvTier = -1
+        activeAdvData = null
+        isAdvertising.set(false)
+        if (callback != null) runCatching { bleAdvertiser?.stopAdvertising(callback) }
     }
 
     override fun stopBleAdvertising() {
-        if (!isAdvertising.get()) return
-        try {
-            bleAdvertiser?.stopAdvertising(legacyAdvertiseCallback)
-        } catch (t: Throwable) {
-            DiagLogger.ble("stopAdvertising threw: ${t.message}")
-        }
-        isAdvertising.set(false)
-    }
-
-    private val legacyAdvertiseCallback = object : AdvertiseCallback() {
-        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-            isAdvertising.set(true)
-            txStarts.incrementAndGet()
-            DiagLogger.ble("Legacy adv STARTED")
-        }
-
-        override fun onStartFailure(errorCode: Int) {
-            isAdvertising.set(false)
-            DiagLogger.ble("Legacy adv FAILED status=$errorCode – will retry on next tick")
-            // No manual retry here – the tick loop naturally retries every second
+        scanHandler.post {
+            pendingAdvertiseData = null
+            scanHandler.removeCallbacks(advReconcile)
+            endAdvertising()
         }
     }
 
@@ -855,14 +881,14 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         wifiRequested = true
         heartbeatHandler.post {
             val manager = wifiP2pManager ?: return@post
-            if (wifiDestroyed.get() || !wifiRequested || !hasWifiDirectPermission()) return@post
+            if (wifiDestroyed.get() || !wifiRequested || !allowWifiDiscovery || !hasWifiDirectPermission()) return@post
             val channel = ensureWifiChannel() ?: return@post
             if (wifiRegistering) return@post
             try {
                 if (!wifiRegistered) {
                     wifiRegistering = true
                     manager.setDnsSdResponseListeners(channel, { instance, _, device ->
-                        if (instance == WIFI_SERVICE_NAME && wifiRequested &&
+                        if (instance == WIFI_SERVICE_NAME && wifiRequested && allowWifiDiscovery &&
                             wifiGroupOwnerAddress == null && !wifiDestroyed.get()) {
                             connectWifiDirect(device.deviceAddress)
                         }
@@ -916,7 +942,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     override fun connectWifiDirect(peerMacAddress: String): Boolean {
         val manager = wifiP2pManager ?: return false
         val channel = wifiP2pChannel ?: return false
-        if (!wifiRequested || !hasWifiDirectPermission() || wifiDestroyed.get() ||
+        if (!wifiRequested || !allowWifiDiscovery || !hasWifiDirectPermission() || wifiDestroyed.get() ||
             wifiGroupOwnerAddress != null || transportBattery <= 10 && !transportCharging) return false
         val now = android.os.SystemClock.elapsedRealtime()
         synchronized(wifiServerLock) {
@@ -1167,10 +1193,14 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     }
 
     override fun onDestroy() {
+        discoveryDestroyed = true
         wifiDestroyed.set(true)
         stopHeartbeat()
-        stopBleScan()
-        stopBleAdvertising()
+        scanHandler.removeCallbacksAndMessages(null)
+        scanRequested = false
+        pendingAdvertiseData = null
+        endRadioScan()
+        endAdvertising()
         synchronized(bleLinkLock) {
             bleDestroyed = true
             bleLinkHandler.removeCallbacksAndMessages(null)
