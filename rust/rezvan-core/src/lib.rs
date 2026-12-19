@@ -382,15 +382,12 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeDrainRelayQueueWithBackpr
         Ok(bytes) if bytes.len() <= 2048 && bytes.len().is_multiple_of(8) => bytes,
         _ => return std::ptr::null_mut(),
     };
-    let blocked: Vec<rezvan_common::NodeId> = bytes
-        .chunks_exact(8)
-        .filter_map(|chunk| chunk.try_into().ok())
-        .collect();
+    let (blocked, _) = bytes.as_chunks::<8>();
     let Some(actions) = with_engine(core_ptr, |engine| {
         let mut actions = engine.drain_emergency_receipts();
         if regular_allowed != 0 {
-            actions.extend(engine.drain_relay_queue_excluding(&blocked));
-            actions.extend(engine.drain_channel_sync_excluding(&blocked));
+            actions.extend(engine.drain_relay_queue_excluding(blocked));
+            actions.extend(engine.drain_channel_sync_excluding(blocked));
         }
         actions
     }) else {
