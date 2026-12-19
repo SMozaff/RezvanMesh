@@ -57,6 +57,18 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private val gattReassembler = BleReassembler()
     private val cachedRssiMap = ConcurrentHashMap<String, Int>()
     private val nodeIdToMac = ConcurrentHashMap<String, String>()
+    private val peerSeenAt = ConcurrentHashMap<String, Long>()
+    @Volatile private var bleTrafficAllowed = false
+    @Volatile private var wifiTrafficAllowed = false
+    private var powerState = MeshPowerPolicy.DEAD
+    private var thermalStatus = 0
+    @Volatile private var wifiAccessEpoch = 0L
+    private var wifiRefreshSerial = 0L
+    private var wifiRefreshStarted = 0L
+    private var wifiRegistrationStarted = 0L
+    private val bleReconnects = AtomicLong()
+    private val wifiReconnects = AtomicLong()
+    private val transportSuspensions = AtomicLong()
 
     // Serializes connection setup, pending admission, sender publication and teardown.
     private val bleLinkLock = Any()
@@ -101,6 +113,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
             if (discoveryDestroyed) return
+            reconcileTransportAccess()
+            expirePeerHints()
             reconcileScan()
             reconcileAdvertising()
             DiagLogger.ble(
@@ -119,9 +133,16 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             MeshServiceConnection.nodeCount.value = uniquePeers
             val bestRssi = cachedRssiMap.values.maxOrNull()
             MeshServiceConnection.signalStrength.value = bestRssi?.let { "$it dBm" } ?: "--"
-            if (wifiRequested && !wifiDestroyed.get()) {
-                refreshWifiConnectionInfo()
-                if (allowWifiDiscovery && wifiGroupOwnerAddress == null) startWifiDirectDiscovery()
+            if (wifiRequested && wifiTrafficAllowed && !wifiDestroyed.get()) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if ((wifiRegistering && now - wifiRegistrationStarted >= 30_000L) ||
+                    (wifiRefreshPending && now - wifiRefreshStarted >= 30_000L)) {
+                    resetWifiAccess()
+                }
+                if (ensureWifiChannel() != null) {
+                    refreshWifiConnectionInfo()
+                    if (allowWifiDiscovery && wifiGroupOwnerAddress == null) startWifiDirectDiscovery()
+                }
             }
             heartbeatHandler.postDelayed(this, 10_000L)
         }
@@ -141,7 +162,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         removeOnCancelPolicy = true
     }
     private var wifiGroup: Triple<InetAddress, InetAddress, Boolean>? = null
-    private var wifiGeneration = 0L
+    @Volatile private var wifiGeneration = 0L
     @Volatile private var transportBattery = 100
     @Volatile private var transportCharging = false
     private val wifiAccepted = AtomicLong()
@@ -166,30 +187,13 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED || discoveryDestroyed) return
             val state = runCatching { bluetoothAdapter?.state }.getOrNull() ?: return
             when (state) {
-                BluetoothAdapter.STATE_ON -> {
-                    bleScanner = runCatching { bluetoothAdapter?.bluetoothLeScanner }.getOrNull()
-                    bleAdvertiser = runCatching { bluetoothAdapter?.bluetoothLeAdvertiser }.getOrNull()
-                    gattServerStartAttempted = false
+                BluetoothAdapter.STATE_ON, BluetoothAdapter.STATE_OFF,
+                BluetoothAdapter.STATE_TURNING_OFF -> {
+                    reconcileTransportAccess()
                     reconcileScan()
                     reconcileAdvertising()
                 }
-                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
-                    scanHandler.removeCallbacks(scanReconcile)
-                    scanHandler.removeCallbacks(advReconcile)
-                    endRadioScan()
-                    endAdvertising()
-                    synchronized(bleLinkLock) {
-                        bleGattMap.keys.toList().forEach { disconnectPeer(it) }
-                        pendingPacketsByMac.clear()
-                        bleConnectAttempts.clear()
-                    }
-                    runCatching { gattServer?.close() }
-                    gattServer = null
-                    gattServerStartAttempted = false
-                    gattReassembler.clear()
-                    bleScanner = null
-                    bleAdvertiser = null
-                }
+
             }
         }
     }
@@ -216,7 +220,13 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         "wifi_local_write_bps_max" to (wifiLinks.values.mapNotNull { it.throughput }.maxOrNull() ?: 0L),
         "wifi_admitted" to wifiAccepted.get(),
         "ble_admitted" to bleAccepted.get(),
-        "transport_rejected" to admissionRejected.get()
+        "transport_rejected" to admissionRejected.get(),
+        "ble_links_ready" to bleSenderMap.size.toLong(),
+        "ble_reconnect_attempts" to bleReconnects.get(),
+        "wifi_reconnect_attempts" to wifiReconnects.get(),
+        "transport_suspensions" to transportSuspensions.get(),
+        "ble_traffic_allowed" to if (bleTrafficAllowed) 1L else 0L,
+        "wifi_traffic_allowed" to if (wifiTrafficAllowed) 1L else 0L
     )
 
     /** A UI-safe view of observed peers. Bluetooth MAC addresses stay inside
@@ -246,7 +256,6 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             "wifiP2p" to (wifiP2pManager != null).toString()
         )
         if (wifiP2pManager != null) {
-            ensureWifiChannel()
             setupWifiDirectReceiver()
         }
         startHeartbeat()
@@ -271,15 +280,18 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
     }
 
-    fun applyPowerPolicy(state: Int) {
+    fun applyPowerPolicy(state: Int, thermal: Int = 0) {
         if (discoveryDestroyed) return
         scanHandler.post {
             if (discoveryDestroyed) return@post
-            scanTier = MeshPowerPolicy.scanTier(state)
-            advertiseTier = MeshPowerPolicy.advertiseTier(state)
+            powerState = state
+            thermalStatus = thermal
+            scanTier = if (thermal >= 3) -1 else MeshPowerPolicy.scanTier(state)
+            advertiseTier = if (thermal >= 3) -1 else MeshPowerPolicy.advertiseTier(state)
             scanRequested = true
             val wasWifiAllowed = allowWifiDiscovery
-            allowWifiDiscovery = MeshPowerPolicy.wifiDiscovery(state)
+            allowWifiDiscovery = thermal < 3 && MeshPowerPolicy.wifiDiscovery(state)
+            reconcileTransportAccess()
             if (!allowWifiDiscovery && wasWifiAllowed) {
                 // Stop discovering new groups; leave authenticated active links intact.
                 runCatching { wifiP2pChannel?.let { wifiP2pManager?.stopPeerDiscovery(it, null) } }
@@ -292,10 +304,72 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
     }
 
+    private fun bleAllowedNow(): Boolean = bleTrafficAllowed && !discoveryDestroyed &&
+        hasScanPermission() && hasAdvertisePermission() && hasConnectPermission() &&
+        runCatching { bluetoothAdapter?.isEnabled == true }.getOrDefault(false)
+
+    private fun wifiAllowedNow(): Boolean = wifiTrafficAllowed && !wifiDestroyed.get() &&
+        hasWifiDirectPermission() && runCatching {
+            context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)?.isWifiEnabled == true
+        }.getOrDefault(false)
+
+    /** Called only on main. Transport gates are published before closing resources,
+     * so old callbacks cannot reopen or admit new traffic during suspension. */
+    private fun reconcileTransportAccess() {
+        if (discoveryDestroyed) return
+        val access = MeshRuntime.inspect(context)
+        val ble = powerState != MeshPowerPolicy.DEAD && thermalStatus < 3 &&
+            access.blePermission && access.bluetoothOn
+        val wifi = powerState < MeshPowerPolicy.HIBERNATION && thermalStatus < 3 &&
+            access.wifiPermission && access.wifiOn
+        if (bleTrafficAllowed && !ble) {
+            bleTrafficAllowed = false
+            transportSuspensions.incrementAndGet()
+            endRadioScan()
+            endAdvertising()
+            synchronized(bleLinkLock) {
+                bleGattMap.keys.toList().forEach { disconnectPeer(it) }
+                pendingPacketsByMac.clear()
+                bleConnectAttempts.clear()
+                nodeIdToMac.clear()
+                cachedRssiMap.clear()
+                peerSeenAt.clear()
+            }
+            runCatching { gattServer?.close() }
+            gattServer = null
+            gattServerStartAttempted = false
+            gattReassembler.clear()
+            bleScanner = null
+            bleAdvertiser = null
+        }
+        bleTrafficAllowed = ble
+        if (wifiTrafficAllowed && !wifi) {
+            wifiTrafficAllowed = false
+            transportSuspensions.incrementAndGet()
+            resetWifiAccess()
+        }
+        wifiTrafficAllowed = wifi
+    }
+
+    /** Bound unauthenticated discovery hints; never retain an unlimited MAC/RSSI
+     * map. Established link ownership is separately capped. */
+    private fun expirePeerHints() = synchronized(bleLinkLock) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        peerSeenAt.entries.filter { now - it.value > 120_000L }.forEach { entry ->
+            if (peerSeenAt.remove(entry.key, entry.value)) {
+                val mac = nodeIdToMac.remove(entry.key)
+                if (mac != null && !nodeIdToMac.containsValue(mac)) {
+                    cachedRssiMap.remove(mac)
+                    disconnectPeer(mac)
+                }
+            }
+        }
+    }
+
     private fun reconcileScan() {
         scanHandler.removeCallbacks(scanReconcile)
         val tier = minOf(scanTier, requestedScanTier)
-        if (discoveryDestroyed || !scanRequested || tier < 0 ||
+        if (!bleAllowedNow() || !scanRequested || tier < 0 ||
             !hasScanPermission() || !hasConnectPermission() ||
             !runCatching { bluetoothAdapter?.isEnabled == true }.getOrDefault(false)) {
             endRadioScan()
@@ -353,7 +427,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (discoveryDestroyed || !isScanning.get()) return
+            if (!bleAllowedNow() || !isScanning.get()) return
             rxScanAll.incrementAndGet()
 
             val scanRecord = result.scanRecord ?: return
@@ -402,11 +476,27 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             DiagLogger.ble("BLE rx peer",
                 "rssi" to result.rssi.toString(),
                 "size" to manufacturerData.size.toString())
-            cachedRssiMap[result.device.address] = result.rssi
-
             val nodeIdHex = manufacturerData.copyOfRange(NODE_ID_OFFSET, NODE_ID_OFFSET + NODE_ID_LEN)
                 .joinToString("") { "%02x".format(it) }
-            nodeIdToMac[nodeIdHex] = result.device.address
+            synchronized(bleLinkLock) {
+                if (!bleAllowedNow()) return
+                if (!peerSeenAt.containsKey(nodeIdHex) && peerSeenAt.size >= 256) {
+                    val oldest = peerSeenAt.minByOrNull { it.value }?.key
+                    if (oldest != null) {
+                        peerSeenAt.remove(oldest)
+                        val previous = nodeIdToMac.remove(oldest)
+                        if (previous != null && !nodeIdToMac.containsValue(previous)) {
+                            cachedRssiMap.remove(previous)
+                            disconnectPeer(previous)
+                        }
+                    }
+                }
+                val previous = nodeIdToMac.put(nodeIdHex, result.device.address)
+                if (previous != null && previous != result.device.address &&
+                    !nodeIdToMac.containsValue(previous)) cachedRssiMap.remove(previous)
+                cachedRssiMap[result.device.address] = result.rssi
+                peerSeenAt[nodeIdHex] = android.os.SystemClock.elapsedRealtime()
+            }
 
             // GAP 5: push immediately on discovery (don't wait 10s for heartbeat)
             MeshServiceConnection.nodeCount.value = (nodeIdToMac.keys + wifiLinks.keys).toSet().size
@@ -448,7 +538,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private fun reconcileAdvertising() {
         scanHandler.removeCallbacks(advReconcile)
         val payload = pendingAdvertiseData
-        if (discoveryDestroyed || advertiseTier < 0 || payload == null ||
+        if (!bleAllowedNow() || advertiseTier < 0 || payload == null ||
             !hasAdvertisePermission() || !hasConnectPermission() ||
             !runCatching { bluetoothAdapter?.isEnabled == true }.getOrDefault(false)) {
             endAdvertising()
@@ -607,6 +697,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             offset: Int,
             value: ByteArray
         ) {
+            if (!bleAllowedNow()) return
             val result = if (characteristic.uuid == MESH_CHARACTERISTIC_WRITE_UUID &&
                 !preparedWrite && offset == 0) {
                 gattReassembler.accept(device.address, value)
@@ -627,25 +718,24 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     /** Starts a bounded reconnect if needed; true only once the write sender is ready. */
     internal fun ensureBleSender(nodeIdHex: String): Boolean = synchronized(bleLinkLock) {
         val mac = nodeIdToMac[nodeIdHex] ?: return@synchronized false
-        if (bleDestroyed) return@synchronized false
+        if (bleDestroyed || !bleAllowedNow()) return@synchronized false
         if (bleSenderMap.containsKey(mac)) return@synchronized true
         if (bleGattMap.containsKey(mac)) return@synchronized false
-        val now = android.os.SystemClock.elapsedRealtime()
-        val previous = bleConnectAttempts[mac]
-        if (previous != null && now - previous < 15_000L) return@synchronized false
-        bleConnectAttempts.remove(mac)
-        if (bleConnectAttempts.size >= 128) {
-            bleConnectAttempts.keys.firstOrNull()?.let { bleConnectAttempts.remove(it) }
-        }
-        bleConnectAttempts[mac] = now
         connectToPeer(mac)
         false
     }
 
     override fun connectToPeer(peerMacAddress: String): Boolean = synchronized(bleLinkLock) {
-        if (bleDestroyed || !hasConnectPermission()) return@synchronized false
+        if (bleDestroyed || !bleAllowedNow()) return@synchronized false
         if (bleGattMap.containsKey(peerMacAddress)) return@synchronized true
         if (bleGattMap.size >= MAX_BLE_CLIENT_LINKS) return@synchronized false
+        val now = android.os.SystemClock.elapsedRealtime()
+        val previous = bleConnectAttempts[peerMacAddress]
+        if (previous != null && now - previous < 15_000L) return@synchronized false
+        bleConnectAttempts.remove(peerMacAddress)
+        if (bleConnectAttempts.size >= 128) bleConnectAttempts.keys.firstOrNull()?.let { bleConnectAttempts.remove(it) }
+        bleConnectAttempts[peerMacAddress] = now
+        bleReconnects.incrementAndGet()
         val gatt = try {
             val device = bluetoothAdapter?.getRemoteDevice(peerMacAddress) ?: return@synchronized false
             device.connectGatt(context, false, gattClientCallback)
@@ -666,6 +756,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     }
 
     override fun sendBlePacket(peerMacAddress: String, data: ByteArray): Boolean {
+        if (!bleAllowedNow()) return false
         val sender = bleSenderMap[peerMacAddress]
         if (sender == null) {
             DiagLogger.ble("sendBlePacket: no sender for $peerMacAddress, queuing after connect")
@@ -677,8 +768,10 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     override fun getMacForNodeId(nodeIdHex: String): String? = nodeIdToMac[nodeIdHex]
 
+    internal fun canAttemptDelivery(): Boolean = bleAllowedNow() || wifiAllowedNow()
+
     internal fun ensureTransportReady(nodeIdHex: String): Boolean =
-        wifiLinks[nodeIdHex]?.isReady == true || ensureBleSender(nodeIdHex)
+        (wifiAllowedNow() && wifiLinks[nodeIdHex]?.isReady == true) || ensureBleSender(nodeIdHex)
 
     internal fun disconnectWifiNode(peer: ByteArray) {
         val hex = peer.joinToString("") { "%02x".format(it) }
@@ -686,8 +779,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     }
 
     override fun sendToNodeId(nodeIdHex: String, data: ByteArray): SendResult {
-        val wifi = wifiLinks[nodeIdHex]
-        val mac = nodeIdToMac[nodeIdHex]
+        val wifi = if (wifiAllowedNow()) wifiLinks[nodeIdHex] else null
+        val mac = if (bleAllowedNow()) nodeIdToMac[nodeIdHex] else null
         val ble = mac?.let { bleSenderMap[it] }
         val candidates = buildList {
             val own = ownNodeId
@@ -718,7 +811,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     }
 
     private fun sendToBleNode(nodeIdHex: String, data: ByteArray): SendResult = synchronized(bleLinkLock) {
-        if (bleDestroyed) return@synchronized SendResult.Failed("Radio is closed")
+        if (bleDestroyed || !bleAllowedNow()) return@synchronized SendResult.Failed("BLE is unavailable")
         val mac = nodeIdToMac[nodeIdHex] ?: return@synchronized SendResult.NoReachablePeer
         val sender = bleSenderMap[mac]
         if (sender != null) {
@@ -767,7 +860,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     private val gattClientCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
-            if (gatt == null) return
+            if (gatt == null || !bleAllowedNow()) return
             synchronized(bleLinkLock) {
                 val addr = gatt.device.address
                 if (bleGattMap[addr] !== gatt) return
@@ -785,7 +878,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt?, mtu: Int, status: Int) {
-            if (gatt == null) return
+            if (gatt == null || !bleAllowedNow()) return
             synchronized(bleLinkLock) {
                 val addr = gatt.device.address
                 if (bleGattMap[addr] !== gatt || bleSenderMap.containsKey(addr)) return
@@ -799,7 +892,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt?, status: Int) {
-            if (gatt == null) return
+            if (gatt == null || !bleAllowedNow()) return
             synchronized(bleLinkLock) {
                 val addr = gatt.device.address
                 if (bleGattMap[addr] !== gatt || bleSenderMap.containsKey(addr)) return
@@ -835,7 +928,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt?, characteristic: BluetoothGattCharacteristic?, status: Int) {
-            if (gatt == null) return
+            if (gatt == null || !bleAllowedNow()) return
             bleSenderMap[gatt.device.address]?.onWriteComplete(gatt, characteristic, status == BluetoothGatt.GATT_SUCCESS)
         }
     }
@@ -844,20 +937,40 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)
 
     private fun ensureWifiChannel(): WifiP2pManager.Channel? {
-        if (wifiDestroyed.get() || !isWifiDirectSupported()) return null
+        if (!wifiAllowedNow() || !isWifiDirectSupported()) return null
         wifiP2pChannel?.let { return it }
+        val epoch = wifiAccessEpoch
         wifiP2pChannel = runCatching {
             wifiP2pManager?.initialize(context, Looper.getMainLooper()) {
-                wifiP2pChannel = null
-                wifiRegistered = false
-                wifiRequestAdded = false
-                wifiRegistering = false
-                wifiRefreshPending = false
-                wifiGroupOwnerAddress = null
-                stopWifiServer()
+                if (epoch == wifiAccessEpoch && !wifiDestroyed.get()) resetWifiAccess()
             }
         }.getOrNull()
         return wifiP2pChannel
+    }
+
+    /** Invalidate asynchronous discovery/group callbacks before teardown. */
+    private fun resetWifiAccess() {
+        wifiAccessEpoch++
+        wifiRefreshSerial++
+        wifiRefreshPending = false
+        wifiRegistered = false
+        wifiRegistering = false
+        wifiRequestAdded = false
+        wifiGroupOwnerAddress = null
+        stopWifiServer()
+        val channel = wifiP2pChannel
+        wifiP2pChannel = null
+        if (channel != null) {
+            runCatching { wifiP2pManager?.stopPeerDiscovery(channel, null) }
+            runCatching { wifiP2pManager?.clearServiceRequests(channel, null) }
+            runCatching { wifiP2pManager?.clearLocalServices(channel, null) }
+            if (groupRequestedByService) {
+                runCatching { wifiP2pManager?.cancelConnect(channel, null) }
+                runCatching { wifiP2pManager?.removeGroup(channel, null) }
+            }
+            if (Build.VERSION.SDK_INT >= 27) runCatching { channel.close() }
+        }
+        groupRequestedByService = false
     }
 
     @Volatile private var wifiRequested = false
@@ -881,14 +994,16 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         wifiRequested = true
         heartbeatHandler.post {
             val manager = wifiP2pManager ?: return@post
-            if (wifiDestroyed.get() || !wifiRequested || !allowWifiDiscovery || !hasWifiDirectPermission()) return@post
+            if (!wifiAllowedNow() || !wifiRequested || !allowWifiDiscovery) return@post
             val channel = ensureWifiChannel() ?: return@post
             if (wifiRegistering) return@post
+            val epoch = wifiAccessEpoch
             try {
                 if (!wifiRegistered) {
                     wifiRegistering = true
+                    wifiRegistrationStarted = android.os.SystemClock.elapsedRealtime()
                     manager.setDnsSdResponseListeners(channel, { instance, _, device ->
-                        if (instance == WIFI_SERVICE_NAME && wifiRequested && allowWifiDiscovery &&
+                        if (epoch == wifiAccessEpoch && instance == WIFI_SERVICE_NAME && wifiRequested && allowWifiDiscovery &&
                             wifiGroupOwnerAddress == null && !wifiDestroyed.get()) {
                             connectWifiDirect(device.deviceAddress)
                         }
@@ -896,20 +1011,23 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                     manager.addLocalService(channel,
                         WifiP2pDnsSdServiceInfo.newInstance(WIFI_SERVICE_NAME, WIFI_SERVICE_TYPE,
                             mapOf("version" to "1")), wifiListener(ok = {
+                            if (epoch != wifiAccessEpoch) return@wifiListener
                             wifiRegistering = false
                             wifiRegistered = true
                             if (wifiRequested) startWifiDirectDiscovery()
-                        }, failed = { wifiRegistering = false }))
+                        }, failed = { if (epoch == wifiAccessEpoch) wifiRegistering = false }))
                     return@post
                 }
                 if (!wifiRequestAdded) {
                     wifiRegistering = true
+                    wifiRegistrationStarted = android.os.SystemClock.elapsedRealtime()
                     manager.addServiceRequest(channel, WifiP2pDnsSdServiceRequest.newInstance(WIFI_SERVICE_TYPE),
                         wifiListener(ok = {
+                            if (epoch != wifiAccessEpoch) return@wifiListener
                             wifiRegistering = false
                             wifiRequestAdded = true
                             if (wifiRequested) startWifiDirectDiscovery()
-                        }, failed = { wifiRegistering = false }))
+                        }, failed = { if (epoch == wifiAccessEpoch) wifiRegistering = false }))
                     return@post
                 }
                 val now = android.os.SystemClock.elapsedRealtime()
@@ -927,39 +1045,39 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     override fun stopWifiDirectDiscovery() {
         wifiRequested = false
-        heartbeatHandler.post {
-            val manager = wifiP2pManager ?: return@post
-            val channel = wifiP2pChannel ?: return@post
-            runCatching { manager.stopPeerDiscovery(channel, null) }
-            runCatching { manager.clearServiceRequests(channel, null) }
-            runCatching { manager.clearLocalServices(channel, null) }
-            wifiRegistered = false
-            wifiRequestAdded = false
-            wifiRegistering = false
-        }
+        heartbeatHandler.post { resetWifiAccess() }
     }
 
     override fun connectWifiDirect(peerMacAddress: String): Boolean {
         val manager = wifiP2pManager ?: return false
         val channel = wifiP2pChannel ?: return false
-        if (!wifiRequested || !allowWifiDiscovery || !hasWifiDirectPermission() || wifiDestroyed.get() ||
+        if (!wifiRequested || !allowWifiDiscovery || !wifiAllowedNow() ||
             wifiGroupOwnerAddress != null || transportBattery <= 10 && !transportCharging) return false
         val now = android.os.SystemClock.elapsedRealtime()
         synchronized(wifiServerLock) {
             if (now - wifiLastConnect < 60_000L) return false
             wifiLastConnect = now
         }
+        wifiReconnects.incrementAndGet()
+        val epoch = wifiAccessEpoch
         return try {
+            groupRequestedByService = true
             manager.connect(channel, WifiP2pConfig().apply { deviceAddress = peerMacAddress },
-                wifiListener(ok = { groupRequestedByService = true }, failed = { DiagLogger.ble("WiFi group connection refused") }))
+                wifiListener(failed = {
+                    if (epoch == wifiAccessEpoch) groupRequestedByService = false
+                    DiagLogger.ble("WiFi group connection refused")
+                }))
             true
-        } catch (_: Exception) { false }
+        } catch (_: Exception) {
+            if (epoch == wifiAccessEpoch) groupRequestedByService = false
+            false
+        }
     }
 
     // Legacy address-specific JNI actions cannot create arbitrary TCP
     // connections. Only an authenticated in-group link may admit a packet.
     override fun sendWifiPacket(peerIpAddress: String, port: Int, data: ByteArray): Boolean {
-        if (port != WIFI_PORT) return false
+        if (port != WIFI_PORT || !wifiAllowedNow()) return false
         return wifiLinks.values.firstOrNull {
             it.isReady && it.socket.inetAddress.hostAddress == peerIpAddress
         }?.offer(data) == true
@@ -983,11 +1101,12 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> refreshWifiConnectionInfo()
                     WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                         if (intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) != WifiP2pManager.WIFI_P2P_STATE_ENABLED) {
-                            wifiRegistered = false
-                            wifiRequestAdded = false
-                            wifiGroupOwnerAddress = null
-                            stopWifiServer()
-                        } else if (wifiRequested) startWifiDirectDiscovery()
+                            wifiTrafficAllowed = false
+                            resetWifiAccess()
+                        } else if (wifiRequested) {
+                            reconcileTransportAccess()
+                            startWifiDirectDiscovery()
+                        }
                     }
                 }
             }
@@ -999,16 +1118,16 @@ class RadioControllerImpl(private val context: Context) : RadioController {
     private fun refreshWifiConnectionInfo() {
         val manager = wifiP2pManager ?: return
         val channel = wifiP2pChannel ?: return
-        if (!wifiRequested || !hasWifiDirectPermission() || wifiDestroyed.get()) {
-            wifiGroupOwnerAddress = null
-            stopWifiServer()
-            return
-        }
+        if (!wifiRequested || !wifiAllowedNow()) return
         if (wifiRefreshPending) return
         wifiRefreshPending = true
+        wifiRefreshStarted = android.os.SystemClock.elapsedRealtime()
+        val epoch = wifiAccessEpoch
+        val serial = ++wifiRefreshSerial
         try {
             manager.requestConnectionInfo(channel) { info ->
-                if (wifiDestroyed.get() || !wifiRequested) {
+                if (epoch != wifiAccessEpoch || serial != wifiRefreshSerial) return@requestConnectionInfo
+                if (!wifiAllowedNow() || !wifiRequested) {
                     wifiRefreshPending = false
                     return@requestConnectionInfo
                 }
@@ -1021,8 +1140,9 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                 }
                 try {
                     manager.requestGroupInfo(channel) { group ->
+                        if (epoch != wifiAccessEpoch || serial != wifiRefreshSerial) return@requestGroupInfo
                         wifiRefreshPending = false
-                        if (wifiDestroyed.get() || !wifiRequested) return@requestGroupInfo
+                        if (!wifiAllowedNow() || !wifiRequested) return@requestGroupInfo
                         val local = runCatching {
                             val iface = NetworkInterface.getByName(group?.`interface` ?: return@runCatching null)
                                 ?: return@runCatching null
@@ -1056,7 +1176,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     private fun configureWifiGroup(local: InetAddress, owner: InetAddress, isOwner: Boolean) {
         synchronized(wifiServerLock) {
-            if (wifiDestroyed.get()) return
+            if (!wifiAllowedNow()) return
             val group = Triple(local, owner, isOwner)
             if (wifiGroup != group) {
                 stopWifiServer()
@@ -1082,7 +1202,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                         val socket = try { server.accept() } catch (_: IOException) { break }
                         synchronized(wifiServerLock) {
                             if (serverSocket !== server || wifiSockets.size >= MAX_WIFI_CLIENTS ||
-                                wifiDestroyed.get()) {
+                                !wifiAllowedNow()) {
                                 runCatching { socket.close() }
                             } else {
                                 wifiSockets.add(socket)
@@ -1108,7 +1228,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
                         socket.bind(InetSocketAddress(local, 0))
                         socket.connect(InetSocketAddress(owner, WIFI_PORT), 5_000)
                         synchronized(wifiServerLock) {
-                            if (generation == wifiGeneration && !wifiDestroyed.get() && wifiSockets.contains(socket)) {
+                            if (generation == wifiGeneration && wifiAllowedNow() && wifiSockets.contains(socket)) {
                                 startWifiLink(socket, true, generation)
                             } else socket.close()
                         }
@@ -1131,7 +1251,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         val link = WifiMeshLink(socket, client, wifiWatchdog,
             proof = service::wifiLinkProof, verify = service::verifyWifiLink,
             onReady = { candidate, node -> synchronized(wifiServerLock) {
-                if (wifiDestroyed.get() || generation != wifiGeneration ||
+                if (!wifiAllowedNow() || generation != wifiGeneration ||
                     !wifiSockets.contains(socket) || wifiLinks[node]?.isReady == true) false
                 else {
                     wifiLinks[node] = candidate
@@ -1140,7 +1260,7 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             } },
             // Wi-Fi has no BLE RSSI; -75 is an internal conservative route
             // metric placeholder, never shown as a measured radio sample.
-            onPacket = { frame -> service.onPacketReceived(frame, -75) },
+            onPacket = { frame -> if (wifiAllowedNow() && generation == wifiGeneration) service.onPacketReceived(frame, -75) },
             onClosed = { candidate -> synchronized(wifiServerLock) {
                 candidate.nodeHex?.let { wifiLinks.remove(it, candidate) }
                 wifiSockets.remove(socket)
@@ -1194,8 +1314,13 @@ class RadioControllerImpl(private val context: Context) : RadioController {
 
     override fun onDestroy() {
         discoveryDestroyed = true
+        bleTrafficAllowed = false
+        wifiTrafficAllowed = false
         wifiDestroyed.set(true)
+        wifiAccessEpoch++
+        wifiRefreshSerial++
         stopHeartbeat()
+        heartbeatHandler.removeCallbacksAndMessages(null)
         scanHandler.removeCallbacksAndMessages(null)
         scanRequested = false
         pendingAdvertiseData = null
@@ -1207,6 +1332,9 @@ class RadioControllerImpl(private val context: Context) : RadioController {
             bleGattMap.keys.toList().forEach { disconnectPeer(it) }
             pendingPacketsByMac.clear()
             bleConnectAttempts.clear()
+            nodeIdToMac.clear()
+            cachedRssiMap.clear()
+            peerSeenAt.clear()
         }
         runCatching { gattServer?.close() }
         gattReassembler.clear()
@@ -1222,6 +1350,8 @@ class RadioControllerImpl(private val context: Context) : RadioController {
         runCatching { wifiP2pChannel?.let { wifiP2pManager?.clearLocalServices(it, null) } }
         runCatching { wifiP2pChannel?.let { wifiP2pManager?.clearServiceRequests(it, null) } }
         try { wifiP2pChannel?.let { wifiP2pManager?.stopPeerDiscovery(it, null) } } catch (_: Throwable) {}
+        if (Build.VERSION.SDK_INT >= 27) runCatching { wifiP2pChannel?.close() }
+        wifiP2pChannel = null
         DiagLogger.ble("RadioController destroyed")
     }
 

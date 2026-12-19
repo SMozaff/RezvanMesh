@@ -58,6 +58,10 @@ class MainActivity : ComponentActivity() {
 
     private var serviceStarted = false
     private var activityResumed = false
+    private var reconnectAttempts = 0
+    private var reconnectJob: Job? = null
+    private var bindingEpoch = 0L
+    private val runtime = com.rezvani.mesh.radio.MeshRuntime
     private val userStopped = mutableStateOf(false)
     private val servicePrefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         if (key == RezvanRadioService.KEY_USER_STOPPED) {
@@ -175,6 +179,9 @@ class MainActivity : ComponentActivity() {
             if (boundService != null) {
                 MeshServiceConnection.onServiceConnected(boundService!!)
                 isServiceBound.value = true
+                reconnectAttempts = 0
+                reconnectJob?.cancel()
+                reconnectJob = null
             }
         }
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -185,18 +192,16 @@ class MainActivity : ComponentActivity() {
             // A user stop or a backgrounded Activity must not start the service.
             releaseRadioBinding()
             DiagLogger.log(this@MainActivity, "Radio service disconnected; recovery requires allowed foreground start")
-            lifecycleScope.launch {
-                kotlinx.coroutines.delay(1_000L)
-                recheckAndStart()
-            }
+            scheduleRecovery()
         }
         override fun onBindingDied(name: ComponentName?) {
             MeshServiceConnection.onServiceDisconnected()
             releaseRadioBinding()
-            recheckAndStart()
+            scheduleRecovery()
         }
         override fun onNullBinding(name: ComponentName?) {
             releaseRadioBinding()
+            scheduleRecovery()
         }
     }
 
@@ -248,6 +253,7 @@ class MainActivity : ComponentActivity() {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     val storageError by identityStorageError
                     val perm by permState
+                    val meshStatus by runtime.status.collectAsState()
                     if (storageError != null) {
                         IdentityStorageErrorScreen(message = storageError!!)
                     } else if (identitySetupRequired.value) {
@@ -305,6 +311,21 @@ class MainActivity : ComponentActivity() {
                                     .edit().putBoolean(RezvanRadioService.KEY_USER_STOPPED, false).apply()
                             }) { Text("Start mesh") }
                         }
+                    } else if (meshStatus.state == com.rezvani.mesh.radio.MeshRuntime.State.FAILED) {
+                        Column(Modifier.fillMaxSize().padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Mesh unavailable", style = MaterialTheme.typography.headlineSmall)
+                            Text(meshStatus.detail)
+                            Text("Check Android permissions and background restrictions. No identity or history has been reset.")
+                            Button(onClick = {
+                                releaseRadioBinding()
+                                reconnectAttempts = 0
+                                runtime.report(com.rezvani.mesh.radio.MeshRuntime.State.IDLE, "Retry requested")
+                                recheckAndStart()
+                            }) { Text("Retry mesh start") }
+                            TextButton(onClick = { openAppSettings() }) { Text("App settings") }
+                        }
                     } else {
                         MainScreenWithBottomNav()
                     }
@@ -316,11 +337,15 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        reconnectAttempts = 0
+        if (bindRequested && !isServiceBound.value) releaseRadioBinding()
         recheckAndStart()
     }
 
     override fun onPause() {
         activityResumed = false
+        reconnectJob?.cancel()
+        reconnectJob = null
         super.onPause()
     }
 
@@ -436,8 +461,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun scheduleRecovery() {
+        if (!activityResumed || userStopped.value || reconnectJob?.isActive == true ||
+            runtime.status.value.state == com.rezvani.mesh.radio.MeshRuntime.State.FAILED) return
+        if (reconnectAttempts >= 3) {
+            runtime.report(com.rezvani.mesh.radio.MeshRuntime.State.FAILED, "Service connection could not be recovered")
+            return
+        }
+        val wait = 1_000L shl reconnectAttempts++
+        reconnectJob = lifecycleScope.launch {
+            delay(wait)
+            reconnectJob = null
+            recheckAndStart()
+        }
+    }
+
     private fun tryStartRadioService() {
-        if (!activityResumed || userStopped.value || serviceStarted || bindRequested) return
+        if (!activityResumed || userStopped.value || serviceStarted || bindRequested ||
+            runtime.status.value.state == com.rezvani.mesh.radio.MeshRuntime.State.FAILED) return
         if (isServiceBound.value) return
         val seed = try {
             IdentityBackupHelper.loadSeed(this) ?: run {
@@ -467,11 +508,22 @@ class MainActivity : ComponentActivity() {
             if (!bindRequested) {
                 serviceStarted = false
                 DiagLogger.log(this, "bindService returned false")
+                scheduleRecovery()
+            } else {
+                // A device may accept a binding without ever returning a callback.
+                val epoch = ++bindingEpoch
+                lifecycleScope.launch {
+                    delay(10_000L)
+                    if (epoch == bindingEpoch && bindRequested && !isServiceBound.value && activityResumed) {
+                        releaseRadioBinding()
+                        scheduleRecovery()
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start radio service", e)
-            serviceStarted = false
-            bindRequested = false
+            releaseRadioBinding()
+            runtime.report(com.rezvani.mesh.radio.MeshRuntime.State.FAILED, "Android refused service start")
         }
     }
 
@@ -564,6 +616,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun releaseRadioBinding() {
+        bindingEpoch++
         if (bindRequested) {
             runCatching { unbindService(serviceConnection) }
             bindRequested = false
@@ -575,6 +628,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         activityResumed = false
+        reconnectJob?.cancel()
         getSharedPreferences(RezvanRadioService.SERVICE_PREFS, Context.MODE_PRIVATE)
             .unregisterOnSharedPreferenceChangeListener(servicePrefsListener)
         try { unregisterReceiver(btStateReceiver) } catch (_: Exception) {}
