@@ -65,6 +65,10 @@ pub struct PersistedSessionState {
     #[serde(default)]
     pub session_created_ms: Vec<(NodeId, u64)>,
     #[serde(default)]
+    pub age_checkpoint_ms: Option<u64>,
+    #[serde(default)]
+    pub session_age_ms: Vec<(NodeId, u64)>,
+    #[serde(default)]
     pub expired_peers: Vec<NodeId>,
     pub channel_keys: Vec<(u32, [u8; 32])>,
     pub epoch_key: Option<[u8; 32]>,
@@ -845,7 +849,12 @@ impl SessionManager {
         alternate_pickles.sort_by_key(|(peer, _)| *peer);
         let mut revoked_peers: Vec<_> = self.revoked_peers.iter().copied().collect();
         revoked_peers.sort();
+        let checkpoint = now_ms();
+        let mut session_age_ms: Vec<_> = self.session_age_ms.iter().map(|(p, a)| (*p, *a)).collect();
+        session_age_ms.sort_by_key(|(peer, _)| *peer);
         Ok(PersistedSessionState {
+            age_checkpoint_ms: (!session_age_ms.is_empty()).then_some(checkpoint),
+            session_age_ms,
             alternate_pickles,
             revoked_peers,
             expired_peers: self.expired_peers.iter().copied().collect(),
@@ -858,7 +867,7 @@ impl SessionManager {
                     let created = self
                         .session_age_ms
                         .get(p)
-                        .map_or(*t, |age| now_ms().saturating_sub(*age));
+                        .map_or(*t, |age| checkpoint.saturating_sub(*age));
                     (*p, created)
                 })
                 .collect(),
@@ -884,6 +893,8 @@ impl SessionManager {
             || state.session_pickles.len() > MAX_PEER_KEYS
             || state.alternate_pickles.len() > MAX_PEER_KEYS
             || state.contact_pins.len() > MAX_PEER_KEYS
+            || state.session_age_ms.len() > MAX_PEER_KEYS
+            || state.session_created_ms.len() > MAX_PEER_KEYS
         {
             return Err("peer state exceeds capacity".into());
         }
@@ -965,9 +976,15 @@ impl SessionManager {
         // A restart lacks an elapsed-clock continuity guarantee. Reconstruct
         // age from the authenticated checkpoint; a future timestamp fails closed.
         let now = now_ms();
+        let stored_ages: HashMap<_, _> = state.session_age_ms.into_iter().collect();
         for peer in self.sessions.keys() {
             let created = *self.session_created_ms.entry(*peer).or_insert(now);
-            let age = now.checked_sub(created).unwrap_or(u64::MAX);
+            let age = match (state.age_checkpoint_ms, stored_ages.get(peer)) {
+                (Some(checkpoint), Some(age)) => now
+                    .checked_sub(checkpoint)
+                    .map_or(u64::MAX, |offline| age.saturating_add(offline)),
+                _ => now.checked_sub(created).unwrap_or(u64::MAX),
+            };
             self.session_age_ms.insert(*peer, age);
         }
         self.peer_keys = peer_keys;

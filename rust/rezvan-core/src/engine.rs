@@ -2135,12 +2135,7 @@ impl MeshEngine {
         self.node_id
     }
 
-    /// Snapshot of the routing table for diagnostics: for each known
-    /// destination, its best route's next_hop/metric/link_quality. Serialized
-    /// as `[count:1]` then per-entry `[dest:8][next_hop:8][metric:4 BE][lq:1]`.
-    /// Previously there was no way to inspect routing state at all outside
-    /// unit tests -- the Diagnostics screen's "Show routing table" button was
-    /// a hardcoded stub string.
+    /// Aggregate resource counts for privacy-preserving diagnostics.
     pub fn resource_snapshot(&self) -> Vec<u8> {
         let (destinations, routes, replay_origins) = self.routing.resource_counts();
         let (sessions, alternate_sessions, peer_keys) = self.sessions.resource_counts();
@@ -2162,6 +2157,12 @@ impl MeshEngine {
         .unwrap_or_default()
     }
 
+    /// Snapshot of the routing table for diagnostics: for each known
+    /// destination, its best route's next_hop/metric/link_quality. Serialized
+    /// as `[count:1]` then per-entry `[dest:8][next_hop:8][metric:4 BE][lq:1]`.
+    /// Previously there was no way to inspect routing state at all outside
+    /// unit tests -- the Diagnostics screen's "Show routing table" button was
+    /// a hardcoded stub string.
     pub fn routing_snapshot(&self) -> Vec<u8> {
         let dests = self.routing.destinations();
         let mut entries = Vec::with_capacity(dests.len());

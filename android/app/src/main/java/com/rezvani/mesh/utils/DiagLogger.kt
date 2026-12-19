@@ -1,9 +1,6 @@
 package com.rezvani.mesh.utils
 
-import android.content.ContentValues
 import android.content.Context
-import android.os.Environment
-import android.provider.MediaStore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -142,33 +139,4 @@ object DiagLogger {
         return logFile?.takeIf { it.exists() }?.readText() ?: "(no log file)"
     }
 
-    /**
-     * Export the current log into MediaStore Downloads as a *single* shareable file.
-     * Call this from a "Share Diagnostics" button – never from hot paths.
-     */
-    fun exportToDownloads(context: Context): android.net.Uri? {
-        val source = logFile ?: return null
-        if (!source.exists()) return null
-
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME,
-                "rezvan_${source.nameWithoutExtension}.txt")
-            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-            put(MediaStore.MediaColumns.RELATIVE_PATH,
-                Environment.DIRECTORY_DOWNLOADS)
-        }
-        val uri = context.contentResolver.insert(
-            MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
-        ) ?: return null
-
-        return try {
-            context.contentResolver.openOutputStream(uri)?.use { os ->
-                source.inputStream().use { it.copyTo(os) }
-            }
-            uri
-        } catch (t: Throwable) {
-            context.contentResolver.delete(uri, null, null)
-            null
-        }
-    }
 }
