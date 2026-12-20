@@ -782,7 +782,7 @@ Encryption protects message content but does not automatically hide radio metada
 
 ### Next feature phase
 
-- [ ] Authenticated message delivery acknowledgements
+- [x] Authenticated remote delivery acknowledgements for Gate 1 direct messages (signed receipt, local-vs-remote receipt semantics; physical validation pending)
 - [x] Identity backup/recovery (seed only)
 - [x] Wi-Fi Direct relay forwarding (software; physical qualification pending)
 - [x] Authenticated direct voice transport (physical qualification pending)
