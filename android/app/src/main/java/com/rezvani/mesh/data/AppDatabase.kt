@@ -13,6 +13,8 @@ import com.rezvani.mesh.data.entities.ChannelEntity
 import com.rezvani.mesh.data.entities.ContactEntity
 import com.rezvani.mesh.data.entities.MessageEntity
 import com.rezvani.mesh.data.entities.DirectReceiptEntity
+import com.rezvani.mesh.data.entities.VoiceBroadcastLogEntity
+import com.rezvani.mesh.data.dao.VoiceBroadcastLogDao
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.io.File
 import java.io.OutputStream
@@ -28,15 +30,17 @@ import java.util.zip.ZipOutputStream
         MessageEntity::class,
         ContactEntity::class,
         ChannelEntity::class,
-        DirectReceiptEntity::class
+        DirectReceiptEntity::class,
+        VoiceBroadcastLogEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun contactDao(): ContactDao
     abstract fun channelDao(): ChannelDao
+    abstract fun voiceBroadcastLogDao(): VoiceBroadcastLogDao
 
     companion object {
         @Volatile
@@ -116,7 +120,28 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        private val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        /**
+         * Adds the voice broadcast log table. The entity declares the same
+         * columns, so this is the schema for fresh installs too.
+         */
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS voice_broadcast_logs (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "timestamp INTEGER NOT NULL, " +
+                        "senderNodeId TEXT NOT NULL, " +
+                        "severity INTEGER NOT NULL, " +
+                        "codec INTEGER NOT NULL, " +
+                        "rssi INTEGER NOT NULL, " +
+                        "audioFilePath TEXT NOT NULL, " +
+                        "durationMs INTEGER NOT NULL, " +
+                        "isIncoming INTEGER NOT NULL)"
+                )
+            }
+        }
+
+        private val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
         /**
          * Gets the database instance.
          *

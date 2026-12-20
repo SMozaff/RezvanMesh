@@ -37,6 +37,14 @@ impl RoomEvent {
                         && !msg.content.is_empty()
                         && msg.content.len() <= MAX_BODY
                         && std::str::from_utf8(&msg.content).is_ok()
+                } else if msg.message_type == 4 {
+                    // Voice broadcast summary: the id, severity, codec,
+                    // total length and duration must parse.
+                    crate::voice_broadcast::parse_meta_content(&msg.content).is_some_and(|meta| {
+                        meta.id == self.id
+                            && meta.total_len > 0
+                            && (meta.total_len as usize) <= crate::voice_broadcast::MAX_AUDIO_BYTES
+                    })
                 } else {
                     rezvan_common::valid_direct_body(msg.message_type, &msg.content)
                 }

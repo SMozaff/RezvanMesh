@@ -83,8 +83,8 @@ These are not hidden defects; they are current project limitations.
 | 3+ device multi-hop | Routing implementation and host tests exist; physical mesh validation required |
 | Emergency flooding | Implemented; physical propagation/TTL validation required |
 | Wi-Fi Direct | Group formation/socket transport implemented; independent multi-hop relay is not complete |
-| Voice transmission | Deliberately disabled |
-| Voice receiver/playback | Not release-ready |
+| Voice transmission | Mesh-wide voice broadcast implemented (signed chunked packets, type 0x10); direct push-to-talk disabled; physical validation pending |
+| Voice receiver/playback | Reassembly, digest verification, Room log persistence and playback implemented; physical validation pending |
 | Identity backup/recovery | Not implemented |
 | OEM/background reliability | Not comprehensively verified |
 | Long-running RF soak test | Not performed |
@@ -129,7 +129,7 @@ The project should therefore remain classified as engineering/beta validation un
 
 ### Voice
 
-Voice transmission is intentionally blocked until the authenticated transport envelope, receiver validation, persistence/playback policy, replay handling, and physical device tests are complete.
+Voice broadcast is implemented in software: clips (AMR-WB or AAC/MP4, max 512 KiB) are split into signed chunk packets (protocol type 0x10), reassembled with SHA-256 verification, journaled to the voice broadcast log, and playable. Push-to-talk remains disabled, and physical device qualification is pending.
 
 ### Identity recovery
 

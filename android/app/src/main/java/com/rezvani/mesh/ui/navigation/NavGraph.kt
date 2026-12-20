@@ -53,6 +53,7 @@ fun NavGraph(
             )
         }
         composable("emergency") { EmergencyScreen() }
+        composable("voice") { VoiceScreen() }
         composable("settings") {
             SettingsScreen(
                 onNavigateBack = { navController.switchTab("network") },

@@ -105,6 +105,7 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
             val timestamp = if (msg.timestamp > 0) msg.timestamp else System.currentTimeMillis()
             val protocolIdBytes = msg.protocolMessageId
             val protocolId = protocolIdBytes?.let(ProtocolMessageId::fromBytes)
+            if (messageType == 4) return null // Voice broadcasts are persisted via the voice broadcast log path.
             if (DirectMedia.isMedia(messageType)) return null // Media is accepted only via the durable journal.
             if (messageType == 0 && protocolId != null && protocolIdBytes != null) {
                 // Gate 1 timestamps and payloads must be stable across retries.
@@ -168,6 +169,7 @@ class MeshServiceConnection(private val context: Context) : ServiceConnection {
             remember(msg)
             return ReceiptAcknowledgementRequest(msg.senderId.copyOf(), msg.conversationId.copyOf(), emergency = true)
         }
+        if (msg.messageType.toInt() == 4) return null // Voice broadcasts are persisted via the voice broadcast log path.
         val kind = msg.messageType.toInt()
         val sender = msg.senderId.joinToString("") { "%02x".format(it) }
         val body = if (DirectMedia.isMedia(kind)) {

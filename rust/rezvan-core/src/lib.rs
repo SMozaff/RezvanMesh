@@ -17,6 +17,7 @@ mod relay_queue;
 mod room_journal;
 mod routing;
 mod session;
+mod voice_broadcast;
 
 use engine::MeshEngine;
 
@@ -755,6 +756,96 @@ pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendBroadcast(
 
     let serialized = action::serialize_actions(&actions);
     vec_to_jbytearray(&mut env, &serialized).unwrap_or(std::ptr::null_mut())
+}
+
+/// Send a voice broadcast (packet type 0x10): the audio is split into
+/// signed chunk packets and broadcast to the mesh.
+/// severity: 1..=5, codec: 0 = AMR-WB, 1 = AAC/MP4, audio: 1..=512 KiB,
+/// duration_ms and created_at_ms must be > 0.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeSendVoiceBroadcast(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    severity: jint,
+    codec: jint,
+    audio: JByteArray,
+    duration_ms: jlong,
+    created_at_ms: jlong,
+) -> jbyteArray {
+    let Ok(severity) = u8::try_from(severity) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(codec) = u8::try_from(codec) else {
+        return std::ptr::null_mut();
+    };
+    if duration_ms <= 0 || created_at_ms <= 0 {
+        return std::ptr::null_mut();
+    }
+    let audio = match jbytearray_to_vec(&mut env, &audio) {
+        Ok(audio) => audio,
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    let actions = match with_engine(core_ptr, |engine| {
+        engine.send_voice_broadcast(
+            severity,
+            codec,
+            &audio,
+            duration_ms as u64,
+            created_at_ms as u64,
+        )
+    }) {
+        Some(actions) => actions,
+        None => return std::ptr::null_mut(),
+    };
+    if actions.is_empty() {
+        return std::ptr::null_mut();
+    }
+
+    let serialized = action::serialize_actions(&actions);
+    vec_to_jbytearray(&mut env, &serialized).unwrap_or(std::ptr::null_mut())
+}
+
+/// Return the audio of a completed voice broadcast that the Android
+/// receive path has not persisted yet (by broadcast id).
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeGetVoiceBroadcast(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    id: JByteArray,
+) -> jbyteArray {
+    let Ok(id) = jbytearray_to_array::<16>(&mut env, &id) else {
+        return std::ptr::null_mut();
+    };
+    let pending = with_engine(core_ptr, |engine| {
+        engine.get_pending_voice_broadcast(id).cloned()
+    })
+    .flatten();
+    let Some(pending) = pending else {
+        return std::ptr::null_mut();
+    };
+    vec_to_jbytearray(&mut env, &pending.audio).unwrap_or(std::ptr::null_mut())
+}
+
+/// Drop a pending voice broadcast audio after the Android receive path
+/// confirmed persistence.
+#[no_mangle]
+pub extern "C" fn Java_com_rezvani_mesh_MeshCore_nativeConfirmVoiceBroadcast(
+    mut env: JNIEnv,
+    _class: JClass,
+    core_ptr: jlong,
+    id: JByteArray,
+) -> jboolean {
+    let Ok(id) = jbytearray_to_array::<16>(&mut env, &id) else {
+        return 0;
+    };
+    let Some(_engine) = with_engine(core_ptr, |engine| engine.confirm_voice_broadcast(id)) else {
+        return 0;
+    };
+    let _ = env;
+    1
 }
 
 #[no_mangle]

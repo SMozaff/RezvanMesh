@@ -11,10 +11,9 @@ import java.util.UUID
 /**
  * Plays received voice broadcasts.
  *
- * Wire payload handed in by the service: [severity:1][codec:1][audio bytes...]
- * where the audio bytes are a containerized recording (AMR-WB / .amr), not raw
- * PCM -- so playback goes through MediaPlayer via a temp file, which handles the
- * container and codec.
+ * The audio is a containerized recording (codec 0 = AMR-WB, codec 1 =
+ * AAC/MP4), not raw PCM -- so playback goes through MediaPlayer via a temp
+ * file, which handles the container and codec.
  *
  * Severity (matches VoiceUiState): 1=Advisory 2=Watch 3=Warning 4=Critical 5=Emergency.
  * For Critical+ we play on the ALARM stream at maximum volume (and restore the
@@ -29,7 +28,7 @@ class VoicePlayer(private val context: Context) {
     private var playingSeverity: Int = 0
     private var savedAlarmVolume: Int? = null
 
-    /** codec: 0 = AMR-WB (.amr). Other values fall back to .amr container. */
+    /** codec: 0 = AMR-WB (.amr), 1 = AAC/MP4 (.m4a). */
     fun play(severity: Int, codec: Byte, audio: ByteArray) {
         if (audio.isEmpty()) return
 
@@ -39,7 +38,7 @@ class VoicePlayer(private val context: Context) {
             if (severity >= playingSeverity) stopInternal() else return
         }
 
-        val ext = if (codec.toInt() == 0) "amr" else "amr"
+        val ext = if (codec.toInt() == 1) "m4a" else "amr"
         val tmp = File(context.cacheDir, "rx_voice_${UUID.randomUUID()}.$ext")
         try {
             tmp.writeBytes(audio)

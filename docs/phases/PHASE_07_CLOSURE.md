@@ -37,7 +37,7 @@ Before production release, validate the full enabled feature matrix on represent
 
 ## Explicit limits
 
-- Attachments and compressed images: 512 KiB maximum per object; no arbitrary-size file support. Voice: 30 seconds and 512 KiB maximum. PTT/emergency voice broadcast is not enabled.
+- Attachments and compressed images: 512 KiB maximum per object; no arbitrary-size file support. Voice: 30 seconds and 512 KiB maximum. PTT is not enabled; the mesh-wide voice broadcast (signed chunk packets, max 512 KiB) is implemented but hardware-qualified on physical devices pending.
 - Compression does not preserve original metadata, orientation, transparency or animation. Uncommitted voice recording uses private cache rather than encrypted Room; it is deleted on discard/send/close or stale-cache cleanup.
 - Cancellation stops local pending retries, not already queued packets or remote erasure. Restored archive history does not restore ratchets, executable outbox or incomplete attachment bodies. Identity recovery restores identity seed, not database keys; do not operate simultaneous devices with the same identity.
 - Logical cleanup reclaims row capacity; no guarantee of immediate physical database shrink. Signed QR verifies possession/signature and pinned key, not human identity without trusted out-of-band comparison.

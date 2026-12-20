@@ -77,6 +77,16 @@ object MeshCore {
     @JvmStatic external fun nativeBuildEmergencyReceipt(corePtr: Long, sender: ByteArray, id: ByteArray): ByteArray?
     @JvmStatic external fun nativeEmergencyReceiptStatus(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeSendBroadcast(corePtr: Long, message: ByteArray): ByteArray?
+    @JvmStatic external fun nativeSendVoiceBroadcast(
+        corePtr: Long,
+        severity: Int,
+        codec: Int,
+        audio: ByteArray,
+        durationMs: Long,
+        createdAtMs: Long
+    ): ByteArray?
+    @JvmStatic external fun nativeGetVoiceBroadcast(corePtr: Long, id: ByteArray): ByteArray?
+    @JvmStatic external fun nativeConfirmVoiceBroadcast(corePtr: Long, id: ByteArray): Boolean
     @JvmStatic external fun nativeGetKeyBundle(corePtr: Long): ByteArray?
     @JvmStatic external fun nativeWifiLinkProof(corePtr: Long, transcript: ByteArray): ByteArray?
     @JvmStatic external fun nativeVerifyWifiLink(corePtr: Long, transcript: ByteArray, proof: ByteArray): ByteArray?

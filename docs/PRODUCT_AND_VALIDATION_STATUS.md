@@ -50,9 +50,7 @@ Real Android process death, force-stop, service restart, reboot, and database mi
 
 ### Voice
 
-Voice send/receive is currently withheld. The service rejects voice broadcast requests until the authenticated receive/send transport, fragmentation, persistence, playback, replay handling, and hardware validation are complete.
-
-This is intentional safety behavior, not a broken fallback.
+Voice broadcast is implemented end to end in software: the sender clips audio (AMR-WB or AAC/MP4, max 512 KiB) into signed chunk packets (protocol type 0x10), receivers reassemble chunks with digest verification, and completed clips are persisted to the voice broadcast log with playback support. Push-to-talk remains disabled; physical-device qualification is pending.
 
 ### Identity recovery
 
@@ -62,7 +60,7 @@ There is currently no backup/recovery workflow for the device identity.
 
 Wi-Fi Direct currently provides group formation and socket-based packet transport.
 
-It is not yet an independent multi-hop mesh. BLE-derived peer addressing is still part of the current discovery model, and Wi-Fi Direct relay forwarding is not complete.
+It is not yet an independent multi-hop mesh. BLE-derived peer addressing is still part of the current discovery model. Direct-message relay forwarding over Wi-Fi links is implemented via signed hop envelopes, but physical multi-hop qualification remains pending.
 
 ## Validation levels
 

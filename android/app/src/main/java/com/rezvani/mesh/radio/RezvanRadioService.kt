@@ -26,7 +26,10 @@ import com.rezvani.mesh.data.repositories.DirectMedia
 import com.rezvani.mesh.data.repositories.MessageRepository
 import com.rezvani.mesh.data.repositories.ProtocolMessageId
 import com.rezvani.mesh.data.repositories.DeliveryRetryPolicy
+import com.rezvani.mesh.data.entities.VoiceBroadcastLogEntity
+import com.rezvani.mesh.rust.DecryptedMessage
 import com.rezvani.mesh.ui.components.PowerState
+import java.io.File
 import com.rezvani.mesh.backup.IdentityBackupHelper
 import com.rezvani.mesh.utils.DiagLogger
 import com.rezvani.mesh.radio.failureMessage
@@ -747,12 +750,16 @@ class RezvanRadioService : Service() {
             onMessage = { msg ->
                 val id = msg.protocolMessageId
                 if (id != null) {
-                    val receipt = connection.commitJournaledDirect(msg)
-                    confirmRoomEvent(ptr, false, msg.senderId, id, receipt != null)
-                    if (receipt != null) {
-                        if (!receipt.emergency) sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
+                    if ((msg.messageType.toInt() and 0xFF) == 4) {
+                        handleVoiceBroadcast(msg, id)
                     } else {
-                        DiagLogger.ble("Reliable inbound event rejected by Room; no receipt sent")
+                        val receipt = connection.commitJournaledDirect(msg)
+                        confirmRoomEvent(ptr, false, msg.senderId, id, receipt != null)
+                        if (receipt != null) {
+                            if (!receipt.emergency) sendReceivedAcknowledgement(receipt.originalSender, receipt.protocolMessageId)
+                        } else {
+                            DiagLogger.ble("Reliable inbound event rejected by Room; no receipt sent")
+                        }
                     }
                 }
             },
@@ -765,6 +772,85 @@ class RezvanRadioService : Service() {
             }
         )
     }
+
+    /**
+     * Voice broadcast journal event (message_type 4): the engine already
+     * reassembled and digest-verified the audio and parked it. Persist the
+     * audio file and the voice broadcast log row, then confirm the room
+     * event so the engine can release the parked audio.
+     */
+    private suspend fun handleVoiceBroadcast(msg: DecryptedMessage, id: ByteArray) {
+        val ptr = enginePtr
+        if (ptr == 0L || isDestroyed.get()) return
+        if (id.size != 16) {
+            DiagLogger.ble("Voice broadcast id has wrong size ${id.size}")
+            return
+        }
+        val audio = withContext(Dispatchers.IO) {
+            com.rezvani.mesh.MeshCore.nativeGetVoiceBroadcast(ptr, id)
+        }
+        if (audio == null) {
+            DiagLogger.ble("Voice broadcast audio missing for id=${id.joinToString("") { "%02x".format(it) }}")
+            confirmRoomEvent(ptr, false, msg.senderId, id, false)
+            return
+        }
+        val meta = parseVoiceBroadcastMeta(msg.content)
+        if (meta == null) {
+            DiagLogger.ble("Voice broadcast metadata invalid for id=${id.joinToString("") { "%02x".format(it) }}")
+            confirmRoomEvent(ptr, false, msg.senderId, id, false)
+            return
+        }
+        val hexId = id.joinToString("") { "%02x".format(it) }
+        val ext = if (meta.codec == 1) "m4a" else "amr"
+        val file = File(applicationContext.cacheDir, "voice_$hexId.$ext")
+        file.writeBytes(audio)
+        val entity = VoiceBroadcastLogEntity(
+            id = hexId,
+            timestamp = if (msg.timestamp > 0) msg.timestamp else System.currentTimeMillis(),
+            senderNodeId = msg.senderId.joinToString("") { "%02x".format(it) },
+            severity = meta.severity,
+            codec = meta.codec,
+            rssi = 0,
+            audioFilePath = file.absolutePath,
+            durationMs = meta.durationMs.toInt(),
+            isIncoming = true
+        )
+        val db = AppDatabase.getInstance(applicationContext, DbKeyProvider.getOrCreateKey(applicationContext))
+        withContext(Dispatchers.IO) { db.voiceBroadcastLogDao().insert(entity) }
+        // Confirm the room event (persists engine state) before releasing
+        // the parked audio, so a retry can still find the audio if confirm
+        // fails mid-way.
+        confirmRoomEvent(ptr, false, msg.senderId, id, true)
+        withContext(Dispatchers.IO) {
+            com.rezvani.mesh.MeshCore.nativeConfirmVoiceBroadcast(ptr, id)
+            saveEngineState()
+        }
+    }
+
+    /** Parse the 30-byte voice broadcast summary in a message content. */
+    private fun parseVoiceBroadcastMeta(content: ByteArray?): VoiceBroadcastMetaContent? {
+        if (content == null || content.size != 30) return null
+        val severity = content[16].toInt() and 0xFF
+        val codec = content[17].toInt() and 0xFF
+        var total_len = 0
+        for (i in 0 until 4) {
+            val byte = content[18 + i].toInt() and 0xFF
+            total_len = (total_len shl 8) or byte
+        }
+        var durationMs = 0L
+        for (i in 0 until 8) {
+            val byte = content[22 + i].toLong() and 0xFFL
+            durationMs = (durationMs shl 8) or byte
+        }
+        if (total_len <= 0 || total_len > 512 * 1024) return null
+        return VoiceBroadcastMetaContent(severity, codec, durationMs)
+    }
+
+    private data class VoiceBroadcastMetaContent(
+        val severity: Int,
+        val codec: Int,
+        val durationMs: Long
+    )
 
     private suspend fun confirmRoomEvent(ptr: Long, ack: Boolean, peer: ByteArray, id: ByteArray, accepted: Boolean) {
         if (isDestroyed.get() || enginePtr != ptr) return
@@ -1047,13 +1133,40 @@ class RezvanRadioService : Service() {
     }
 
     /**
-     * Voice transport is deliberately unavailable until the authenticated voice
-     * envelope and end-to-end receive path are implemented. Raw recordings
-     * must not be injected into the mesh packet transport.
+     * Sends a voice broadcast: the native engine splits the audio into
+     * signed chunk packets (protocol type 0x10) and broadcasts them to the
+     * mesh. Raw recordings never enter the packet transport directly;
+     * they travel inside the authenticated chunk envelopes.
      */
-    suspend fun sendVoiceBroadcast(packet: ByteArray): SendResult {
-        DiagLogger.ble("Voice broadcast blocked pending transport verification, size=${packet.size}")
-        return SendResult.Failed("Voice broadcast is unavailable while transport verification is in progress")
+    suspend fun sendVoiceBroadcast(
+        severity: Int,
+        codec: Int,
+        audio: ByteArray,
+        durationMs: Long
+    ): SendResult {
+        if (enginePtr == 0L || radioController == null) return SendResult.NotReady
+        return try {
+            val result = withContext(Dispatchers.IO) {
+                com.rezvani.mesh.MeshCore.nativeSendVoiceBroadcast(
+                    enginePtr,
+                    severity,
+                    codec,
+                    audio,
+                    durationMs,
+                    System.currentTimeMillis()
+                )
+            }
+            if (result == null) {
+                return SendResult.Failed("Voice broadcast rejected or rate limit reached")
+            }
+            if (!withContext(Dispatchers.IO) { saveEngineState() }) {
+                return SendResult.Failed("Could not persist voice broadcast state")
+            }
+            ActionDispatcher.dispatch(result, radioController!!)
+        } catch (e: Exception) {
+            DiagLogger.err("SERVICE", "Voice broadcast send error: ${e.message}", e)
+            SendResult.Failed(e.message ?: "Could not submit voice broadcast to the mesh")
+        }
     }
 
     fun getRadioController(): RadioControllerImpl? = radioController

@@ -10,7 +10,7 @@ data class VoiceBroadcastLogEntity(
     val timestamp: Long,
     val senderNodeId: String, // hex string
     val severity: Int,
-    val codec: Int, // 0=AMR_WB, 1=Opus
+    val codec: Int, // 0=AMR_WB, 1=AAC
     val rssi: Int,
     val audioFilePath: String,
     val durationMs: Int,

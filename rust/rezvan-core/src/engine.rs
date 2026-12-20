@@ -39,6 +39,9 @@ pub struct MeshEngine {
     channel_sync_cursor: usize,
     elapsed_ms: Option<u64>,
     route_elapsed_remainder_ms: u64,
+    voice_broadcast_sessions: Vec<crate::voice_broadcast::VoiceBroadcastSession>,
+    voice_broadcast_seen: Vec<crate::voice_broadcast::VoiceBroadcastSeen>,
+    pending_voice_broadcasts: Vec<crate::voice_broadcast::PendingVoiceBroadcast>,
 }
 
 impl MeshEngine {
@@ -74,6 +77,9 @@ impl MeshEngine {
             channel_sync_cursor: 0,
             elapsed_ms: None,
             route_elapsed_remainder_ms: 0,
+            voice_broadcast_sessions: Vec::new(),
+            voice_broadcast_seen: Vec::new(),
+            pending_voice_broadcasts: Vec::new(),
         }
     }
 
@@ -325,7 +331,7 @@ impl MeshEngine {
         let mut journaled = false;
         if let Some(msg) = message {
             if let Some(id) = msg.protocol_message_id {
-                let emergency = msg.message_type == 3;
+                let emergency = matches!(msg.message_type, 3 | 4);
                 journaled |= room_journal::admit_live(
                     &mut self.room_events,
                     RoomEvent {
@@ -530,6 +536,7 @@ impl MeshEngine {
                 | crate::emergency::RECEIPT
                 | crate::managed_channel::SYNC
                 | crate::managed_channel::SYNC_ACK
+                | crate::voice_broadcast::PACKET_TYPE_VOICE_BROADCAST
         );
 
         // The frame must be *exactly* as long as the header claims, for signed
@@ -547,8 +554,9 @@ impl MeshEngine {
         // start interpreting attacker-chosen data.
         //
         // An exact check is safe for the relay path: `build_relay_action`
-        // copies `payload_len` and the payload unchanged (and only mutates
-        // ttl/hop_count for unsigned 0x02), so the total length is preserved.
+        // preserves the original packet bytes unchanged inside a signed
+        // `0x09` envelope (it never re-serializes the inner header), so the
+        // total length is preserved for every packet type.
         let expected_len = payload_end.saturating_add(if needs_sig {
             MESH_PACKET_SIGNATURE_LEN
         } else {
@@ -769,13 +777,15 @@ impl MeshEngine {
             if budget.is_some()
                 || !matches!(
                     original.packet_type,
-                    0x03 | 0x06
+                    0x02 | 0x03
+                        | 0x06
                         | PACKET_TYPE_MESSAGE_ACK
                         | PACKET_TYPE_SIGNED_DIRECT
                         | crate::managed_channel::ADVERT
                         | crate::emergency::RECEIPT
                         | crate::managed_channel::SYNC
                         | crate::managed_channel::SYNC_ACK
+                        | crate::voice_broadcast::PACKET_TYPE_VOICE_BROADCAST
                 )
                 || header.destination != original.destination
                 || (relay_queue::is_durable_type(original.packet_type)
@@ -847,6 +857,32 @@ impl MeshEngine {
             }
             if let Some(entry) = self.emergency_seen.last_mut() {
                 entry.observed_relay = budget.is_some();
+            }
+        }
+
+        // Voice broadcast chunk semantics: public broadcast destination,
+        // bounded TTL, known sender link. Full chunk validation (frame
+        // bounds, metadata agreement, digest) happens in the dispatch arm.
+        if header.packet_type == crate::voice_broadcast::PACKET_TYPE_VOICE_BROADCAST {
+            let Some(key) = self.sessions.peer_ed25519_identity(&header.originator) else {
+                return (
+                    None,
+                    vec![Action::DiagLog {
+                        tag: "RUST".into(),
+                        level: 2,
+                        message: format!(
+                            "Voice broadcast from unknown sender {:02x?} -- dropping (no KeyAnnouncement yet)",
+                            header.originator
+                        ),
+                    }],
+                );
+            };
+            if header.destination != rezvan_common::BROADCAST_DESTINATION
+                || header.ttl == 0
+                || header.ttl > crate::voice_broadcast::VOICE_TTL
+                || !self.sessions.link_peer_allowed(&header.originator, &key)
+            {
+                return (None, Vec::new());
             }
         }
 
@@ -939,6 +975,7 @@ impl MeshEngine {
                 | crate::emergency::RECEIPT
                 | crate::managed_channel::SYNC
                 | crate::managed_channel::SYNC_ACK
+                | crate::voice_broadcast::PACKET_TYPE_VOICE_BROADCAST
         );
         if is_relay_candidate {
             // An exact repeat from the same upstream relay can regenerate
@@ -1195,8 +1232,11 @@ impl MeshEngine {
         )
     }
 
-    /// Forward unsigned direct messages by updating their hop header.
-    /// Signed messages retain the original bytes inside a signed relay envelope.
+    /// Forward relayed packets inside a signed `0x09` envelope so the
+    /// immediate hop is the envelope originator. This gives every transport
+    /// (BLE and Wi-Fi Direct) a verified hop attribution for relayed
+    /// traffic, including `0x02` direct ciphertext whose own header carries
+    /// no signature. The original packet bytes are preserved unchanged.
     fn build_relay_action(
         &mut self,
         header: &MeshPacketHeader,
@@ -1213,22 +1253,10 @@ impl MeshEngine {
         if remaining == 0 {
             return None;
         }
-        let data = if header.packet_type == 0x02 {
-            let mut relayed = MeshPacketHeader {
-                ttl: remaining,
-                hop_count: header.hop_count.saturating_add(1),
-                next_hop,
-                ..header.clone()
-            }
-            .serialize();
-            relayed.extend_from_slice(&raw_packet[MeshPacketHeader::SIZE..]);
-            relayed
-        } else {
-            if raw_packet.len() > u16::MAX as usize {
-                return None;
-            }
-            self.build_signed_packet(0x09, remaining, &header.destination, raw_packet)
-        };
+        if raw_packet.len() > u16::MAX as usize {
+            return None;
+        }
+        let data = self.build_signed_packet(0x09, remaining, &header.destination, raw_packet);
 
         Some(Action::SendBlePacket {
             target: next_hop,
@@ -1664,8 +1692,138 @@ impl MeshEngine {
                 }
                 (None, Vec::new())
             }
+            crate::voice_broadcast::PACKET_TYPE_VOICE_BROADCAST => {
+                // Feed the chunk frame into the reassembly state machine.
+                // The DecryptedMessage is emitted once the last chunk
+                // arrives and the audio digest verifies.
+                let msg = self.process_voice_chunk(header, raw_packet, payload_end, rssi);
+                (msg, Vec::new())
+            }
             _ => (None, Vec::new()),
         }
+    }
+
+    /// Process one voice broadcast chunk frame (packet type 0x10).
+    ///
+    /// Chunks are reassembled in bounded sessions; the first chunk that
+    /// completes the set produces the message_type 4 DecryptedMessage
+    /// (metadata summary) and parks the verified audio for the Android
+    /// receive path to persist.
+    fn process_voice_chunk(
+        &mut self,
+        header: &MeshPacketHeader,
+        raw_packet: &[u8],
+        payload_end: usize,
+        rssi: i32,
+    ) -> Option<DecryptedMessage> {
+        let payload = raw_packet.get(MeshPacketHeader::SIZE..payload_end)?;
+        let chunk = crate::voice_broadcast::parse_chunk(payload)?;
+        // A broadcast id is admitted once; replays are dropped.
+        if self
+            .voice_broadcast_seen
+            .iter()
+            .any(|entry| entry.id == chunk.meta.id)
+        {
+            return None;
+        }
+        if header.destination != rezvan_common::BROADCAST_DESTINATION
+            || header.ttl == 0
+            || header.ttl > crate::voice_broadcast::VOICE_TTL
+        {
+            return None;
+        }
+        let total_chunks = chunk.meta.total_chunks as usize;
+        let index = match self
+            .voice_broadcast_sessions
+            .iter()
+            .position(|session| session.meta.id == chunk.meta.id)
+        {
+            Some(index) => index,
+            None => {
+                if self.voice_broadcast_sessions.len() >= crate::voice_broadcast::MAX_IN_PROGRESS {
+                    return None;
+                }
+                let session = crate::voice_broadcast::VoiceBroadcastSession {
+                    meta: chunk.meta.clone(),
+                    chunks: vec![None; total_chunks],
+                };
+                self.voice_broadcast_sessions.push(session);
+                self.voice_broadcast_sessions.len() - 1
+            }
+        };
+        // Every chunk must agree on the broadcast metadata.
+        if !self.voice_broadcast_sessions[index].meta_matches(&chunk.meta) {
+            return None;
+        }
+        // A repeated chunk index (different sequence, same id) is a
+        // duplicate; the exact-duplicate case is already dropped by the
+        // relay sequence replay protection.
+        if self.voice_broadcast_sessions[index].chunks[chunk.index].is_some() {
+            return None;
+        }
+        self.voice_broadcast_sessions[index].chunks[chunk.index] = Some(chunk.bytes);
+        // Not complete yet?
+        if self.voice_broadcast_sessions[index]
+            .chunks
+            .iter()
+            .any(|c| c.is_none())
+        {
+            return None;
+        }
+        // Reassemble and verify the audio digest before surfacing it.
+        let audio: Vec<u8> = self.voice_broadcast_sessions[index]
+            .chunks
+            .iter()
+            .flatten()
+            .flat_map(|c| c.as_slice())
+            .copied()
+            .collect();
+        if crate::voice_broadcast::audio_digest(&audio)
+            != self.voice_broadcast_sessions[index].meta.digest
+        {
+            // Digest mismatch: drop the session, never surface audio.
+            self.voice_broadcast_sessions.remove(index);
+            return None;
+        }
+        let meta = self.voice_broadcast_sessions[index].meta.clone();
+        let content = crate::voice_broadcast::encode_meta_content(
+            meta.id,
+            meta.severity,
+            meta.codec,
+            meta.total_len,
+            meta.duration_ms,
+        );
+        let msg = DecryptedMessage {
+            conversation_id: meta.id,
+            sender_id: header.originator,
+            timestamp: meta.created_at_ms,
+            message_type: 4,
+            protocol_message_id: Some(meta.id),
+            content,
+        };
+        // Park the verified audio for the Android receive path, admit the
+        // broadcast id for replay suppression, and drop the reassembly.
+        let pending = crate::voice_broadcast::PendingVoiceBroadcast {
+            id: meta.id,
+            sender_id: header.originator,
+            severity: meta.severity,
+            codec: meta.codec,
+            audio,
+            duration_ms: meta.duration_ms,
+            timestamp: meta.created_at_ms,
+            rssi,
+        };
+        if self.pending_voice_broadcasts.len() >= crate::voice_broadcast::MAX_PENDING {
+            self.pending_voice_broadcasts.remove(0);
+        }
+        self.pending_voice_broadcasts.push(pending);
+        crate::voice_broadcast::admit_seen(
+            &mut self.voice_broadcast_seen,
+            meta.id,
+            relay_queue::now_secs(),
+        );
+        self.voice_broadcast_sessions.remove(index);
+        Some(msg)
     }
 
     /// Process a deserialized beacon. Verifies the 7-byte MAC if we know the
@@ -2066,6 +2224,74 @@ impl MeshEngine {
         }]
     }
 
+    /// Send a voice broadcast: the audio is split into chunks and each chunk
+    /// is a signed broadcast packet (type 0x10), so it can traverse relays
+    /// like any other mesh broadcast.
+    pub fn send_voice_broadcast(
+        &mut self,
+        severity: u8,
+        codec: u8,
+        audio: &[u8],
+        duration_ms: u64,
+        created_at_ms: u64,
+    ) -> Vec<Action> {
+        if !(1..=crate::voice_broadcast::MAX_SEVERITY).contains(&severity)
+            || !matches!(
+                codec,
+                crate::voice_broadcast::CODEC_AMR_WB | crate::voice_broadcast::CODEC_AAC
+            )
+            || audio.is_empty()
+            || audio.len() > crate::voice_broadcast::MAX_AUDIO_BYTES
+            || created_at_ms == 0
+        {
+            return Vec::new();
+        }
+        let total_len = audio.len() as u32;
+        let total_chunks = match crate::voice_broadcast::total_chunk_count(total_len) {
+            Some(count) => count,
+            None => return Vec::new(),
+        };
+        let id: [u8; 16] = self
+            .crypto
+            .random_bytes(16)
+            .try_into()
+            .expect("fixed random length");
+        if !crate::voice_broadcast::admit_seen(
+            &mut self.voice_broadcast_seen,
+            id,
+            relay_queue::now_secs(),
+        ) {
+            return Vec::new();
+        }
+        let meta = crate::voice_broadcast::VoiceBroadcastMeta {
+            id,
+            total_len,
+            total_chunks,
+            severity,
+            codec,
+            duration_ms,
+            created_at_ms,
+            digest: crate::voice_broadcast::audio_digest(audio),
+        };
+        let mut actions = Vec::new();
+        for index in 0..total_chunks as usize {
+            let Some(frame) = crate::voice_broadcast::encode_chunk(&meta, index, audio) else {
+                return Vec::new();
+            };
+            let packet = self.build_signed_packet(
+                crate::voice_broadcast::PACKET_TYPE_VOICE_BROADCAST,
+                crate::voice_broadcast::VOICE_TTL,
+                &rezvan_common::BROADCAST_DESTINATION,
+                &frame,
+            );
+            actions.push(Action::SendBlePacket {
+                target: crate::action::BROADCAST_TARGET,
+                data: packet,
+            });
+        }
+        actions
+    }
+
     pub fn send_broadcast(&mut self, message: &[u8]) -> Vec<Action> {
         let now = relay_queue::now_secs();
         let id: [u8; 16] = self
@@ -2138,6 +2364,25 @@ impl MeshEngine {
 
     pub fn node_id(&self) -> NodeId {
         self.node_id
+    }
+
+    /// Completed voice broadcast audio waiting for the Android receive
+    /// path to persist (Room row + audio file).
+    pub fn get_pending_voice_broadcast(
+        &self,
+        id: [u8; 16],
+    ) -> Option<&crate::voice_broadcast::PendingVoiceBroadcast> {
+        self.pending_voice_broadcasts
+            .iter()
+            .find(|pending| pending.id == id)
+    }
+
+    /// Drop a pending voice broadcast audio after the Android receive path
+    /// confirmed persistence.
+    pub fn confirm_voice_broadcast(&mut self, id: [u8; 16]) -> bool {
+        self.pending_voice_broadcasts
+            .retain(|pending| pending.id != id);
+        true
     }
 
     /// Aggregate resource counts for privacy-preserving diagnostics.
@@ -2214,6 +2459,7 @@ impl MeshEngine {
             emergency_seen: self.emergency_seen.clone(),
             managed_channels: self.managed_channels.clone(),
             channel_transitions: self.channel_transitions.clone(),
+            pending_voice_broadcasts: self.pending_voice_broadcasts.clone(),
         })
     }
 
@@ -2265,6 +2511,19 @@ impl MeshEngine {
                     && entry.confirmations.len() <= crate::emergency::MAX_CONFIRMATIONS
             })
             .take(256)
+            .collect();
+        self.pending_voice_broadcasts = state
+            .pending_voice_broadcasts
+            .into_iter()
+            .filter(|pending| {
+                pending.id != [0; 16]
+                    && pending.audio.len() <= crate::voice_broadcast::MAX_AUDIO_BYTES
+                    && (1..=crate::voice_broadcast::MAX_SEVERITY).contains(&pending.severity)
+                    && matches!(
+                        pending.codec,
+                        crate::voice_broadcast::CODEC_AMR_WB | crate::voice_broadcast::CODEC_AAC
+                    )
+            })
             .collect();
         for receipt in state.custody_receipts {
             relay_queue::remember_receipt(&mut self.custody_receipts, receipt, now);
@@ -3599,16 +3858,18 @@ mod tests {
         // session -- it would just fail) or dropping it.
         let mut alice = make_engine(1);
         let mut bob = make_engine(2);
-        let carol = make_engine(3);
+        let mut carol = make_engine(3);
 
         // Alice needs a session with Carol to send an encrypted 0x02 --
         // exchange keys directly (in reality this might itself go through
         // relay, but that's a separate concern from what this test checks).
-        let carol_bundle_holder = {
-            let mut carol_for_bundle = make_engine(3);
-            carol_for_bundle.key_bundle()
-        };
-        alice.register_peer_keys(&carol.node_id, &carol_bundle_holder);
+        let carol_bundle = carol.key_bundle();
+        alice.register_peer_keys(&carol.node_id, &carol_bundle);
+        let alice_bundle = alice.key_bundle();
+        carol.register_peer_keys(&alice.node_id, &alice_bundle);
+        // Carol must know Bob's identity to verify his relay envelope.
+        let bob_bundle = bob.key_bundle();
+        carol.register_peer_keys(&bob.node_id, &bob_bundle);
 
         // Alice's routing table must know to reach Carol via Bob.
         seed_route(&mut alice, carol.node_id, bob.node_id);
@@ -3650,30 +3911,108 @@ mod tests {
             "Bob must relay toward Carol (his resolved next hop for Carol)"
         );
 
-        // The relayed packet must have ttl decremented and hop_count
-        // incremented relative to what Alice originally sent (0x02 has no
-        // outer signature, so this mutation is safe -- see
-        // build_relay_action's docs).
+        // Relay now wraps every forwarded packet in a signed 0x09 envelope.
+        // The outer originator is the relay, which is what both transports
+        // require to attribute a packet to the immediate hop. The inner
+        // 0x02 bytes (header + ciphertext) are preserved unchanged.
         let original_header = rezvan_common::MeshPacketHeader::deserialize(data).unwrap();
         let relayed_header = rezvan_common::MeshPacketHeader::deserialize(relayed_data).unwrap();
         assert_eq!(
-            relayed_header.ttl,
-            original_header.ttl - 1,
-            "relay must decrement ttl for unsigned (0x02) packets"
+            relayed_header.packet_type, 0x09,
+            "relayed 0x02 must carry a signed 0x09 hop envelope"
         );
         assert_eq!(
-            relayed_header.hop_count,
-            original_header.hop_count + 1,
-            "relay must increment hop_count for unsigned (0x02) packets"
-        );
-        assert_eq!(
-            relayed_header.originator, alice.node_id,
-            "originator must be preserved through relay"
+            relayed_header.originator, bob.node_id,
+            "envelope originator must be the immediate relay"
         );
         assert_eq!(
             relayed_header.destination, carol.node_id,
             "destination must be preserved through relay"
         );
+        assert_eq!(
+            relayed_header.ttl,
+            original_header.ttl - 1,
+            "envelope must decrement ttl on relay"
+        );
+        let inner_end = rezvan_common::MeshPacketHeader::SIZE + relayed_header.payload_len as usize;
+        let inner_bytes = &relayed_data[rezvan_common::MeshPacketHeader::SIZE..inner_end];
+        let inner_header = rezvan_common::MeshPacketHeader::deserialize(inner_bytes).unwrap();
+        assert_eq!(inner_header.packet_type, 0x02);
+        assert_eq!(
+            inner_header.originator, alice.node_id,
+            "original originator must be preserved inside the envelope"
+        );
+        assert_eq!(inner_header.destination, carol.node_id);
+        assert_eq!(inner_header.ttl, original_header.ttl);
+
+        // Carol must unwrap the signed envelope and decrypt the original
+        // message end to end.
+        let (message, carol_actions) = carol.process_incoming(relayed_data, -60, 0);
+        let message = message.expect("Carol must decrypt the relayed direct message");
+        assert_eq!(message.sender_id, alice.node_id);
+        assert_eq!(message.content, b"hello via relay");
+        assert!(carol_actions.is_empty());
+    }
+
+    #[test]
+    fn test_unicast_relayed_across_two_intermediate_hops() {
+        // Alice -> Bob -> Carol -> Dave. Verifies that a relay receiving a
+        // wrapped 0x02 unwraps it, re-wraps it with its own 0x09 envelope,
+        // and the final recipient still decrypts it.
+        let mut alice = make_engine(1);
+        let mut bob = make_engine(2);
+        let mut carol = make_engine(3);
+        let mut dave = make_engine(4);
+
+        let dave_bundle = dave.key_bundle();
+        alice.register_peer_keys(&dave.node_id, &dave_bundle);
+        let alice_bundle = alice.key_bundle();
+        dave.register_peer_keys(&alice.node_id, &alice_bundle);
+
+        // Each relay must be able to verify the next wrapper's signature.
+        exchange_key_announcements(&mut bob, &mut carol);
+        exchange_key_announcements(&mut carol, &mut dave);
+
+        seed_route(&mut alice, dave.node_id, bob.node_id);
+        seed_route(&mut bob, dave.node_id, carol.node_id);
+        seed_route(&mut carol, dave.node_id, dave.node_id);
+
+        let actions = alice.send_message(&dave.node_id, b"two relays", 0);
+        let Action::SendBlePacket { data, .. } = &actions[0] else {
+            panic!("expected direct send");
+        };
+
+        let (msg, bob_actions) = bob.process_incoming(data, -60, 0);
+        assert!(msg.is_none());
+        let Action::SendBlePacket { data: bob_wire, .. } = &bob_actions[0] else {
+            panic!("expected Bob relay");
+        };
+        let bob_outer = rezvan_common::MeshPacketHeader::deserialize(bob_wire).unwrap();
+        assert_eq!(bob_outer.packet_type, 0x09);
+        assert_eq!(bob_outer.originator, bob.node_id);
+
+        let (msg, carol_actions) = carol.process_incoming(bob_wire, -60, 0);
+        assert!(msg.is_none());
+        let Action::SendBlePacket {
+            data: carol_wire, ..
+        } = &carol_actions[0]
+        else {
+            panic!("expected Carol relay");
+        };
+        let carol_outer = rezvan_common::MeshPacketHeader::deserialize(carol_wire).unwrap();
+        assert_eq!(carol_outer.packet_type, 0x09);
+        assert_eq!(carol_outer.originator, carol.node_id);
+        assert_eq!(
+            carol_outer.ttl,
+            bob_outer.ttl - 1,
+            "each hop must spend one unit of the envelope budget"
+        );
+
+        let (message, dave_actions) = dave.process_incoming(carol_wire, -60, 0);
+        let message = message.expect("Dave must decrypt the twice-relayed message");
+        assert_eq!(message.sender_id, alice.node_id);
+        assert_eq!(message.content, b"two relays");
+        assert!(dave_actions.is_empty());
     }
 
     #[test]
@@ -4111,5 +4450,228 @@ mod managed_channel_tests {
             panic!("packet");
         };
         assert!(member.process_incoming(data, -60, 2).0.is_none());
+    }
+}
+
+#[cfg(test)]
+mod voice_broadcast_tests {
+    use super::*;
+    use rezvan_crypto::SodiumCryptoProvider;
+
+    fn make_engine(seed_byte: u8) -> MeshEngine {
+        MeshEngine::new(&[seed_byte; 32], Box::new(SodiumCryptoProvider))
+    }
+
+    fn build_legit_key_announcement(sender: &mut MeshEngine) -> Vec<u8> {
+        let bundle = sender.key_bundle();
+        sender.build_signed_packet(0x05, 1, &[0u8; 8], &bundle)
+    }
+
+    fn exchange_key_announcements(alice: &mut MeshEngine, bob: &mut MeshEngine) {
+        let a_announce = build_legit_key_announcement(alice);
+        bob.process_incoming(&a_announce, -60, 0);
+        let b_announce = build_legit_key_announcement(bob);
+        alice.process_incoming(&b_announce, -60, 0);
+    }
+
+    fn sample_audio(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Send a voice broadcast from alice to bob and feed every chunk packet
+    /// to bob. Returns the actions and the DecryptedMessage emitted once
+    /// the last chunk arrives (if any).
+    fn send_and_deliver(
+        alice: &mut MeshEngine,
+        bob: &mut MeshEngine,
+        audio: &[u8],
+        severity: u8,
+        codec: u8,
+    ) -> (Vec<Action>, Option<DecryptedMessage>) {
+        let actions = alice.send_voice_broadcast(severity, codec, audio, 1000, 1_700_000_000_000);
+        assert!(
+            !actions.is_empty(),
+            "voice broadcast must produce chunk actions"
+        );
+        let mut emitted: Option<DecryptedMessage> = None;
+        for action in &actions {
+            let Action::SendBlePacket { data, .. } = action else {
+                panic!("expected SendBlePacket");
+            };
+            let (msg, _actions) = bob.process_incoming(data, -60, 1_700_000_000_000);
+            if msg.is_some() {
+                emitted = msg;
+            }
+        }
+        (actions, emitted)
+    }
+
+    #[test]
+    fn voice_broadcast_send_and_receive_reassembles() {
+        let mut alice = make_engine(1);
+        let mut bob = make_engine(2);
+        exchange_key_announcements(&mut alice, &mut bob);
+
+        let audio = sample_audio(9000); // 3 chunks (4096 + 4096 + 808)
+        let (actions, emitted) = send_and_deliver(&mut alice, &mut bob, &audio, 3, 1);
+        assert_eq!(actions.len(), 3, "9000 bytes need 3 chunks");
+        let msg = emitted.expect("completed broadcast must emit a message");
+        assert_eq!(msg.message_type, 4);
+        assert_eq!(msg.sender_id, alice.node_id());
+        assert_eq!(msg.protocol_message_id, Some(msg.conversation_id));
+        let meta = crate::voice_broadcast::parse_meta_content(&msg.content)
+            .expect("message content must parse as voice broadcast meta");
+        assert_eq!(meta.id, msg.conversation_id);
+        assert_eq!(meta.severity, 3);
+        assert_eq!(meta.codec, 1);
+        assert_eq!(meta.total_len, 9000);
+        assert_eq!(bob.pending_voice_broadcasts.len(), 1);
+        let pending = &bob.pending_voice_broadcasts[0];
+        assert_eq!(pending.audio, audio);
+        assert_eq!(pending.severity, 3);
+        assert_eq!(pending.codec, 1);
+        assert_eq!(pending.sender_id, alice.node_id());
+    }
+
+    #[test]
+    fn voice_broadcast_replay_is_suppressed() {
+        let mut alice = make_engine(1);
+        let mut bob = make_engine(2);
+        exchange_key_announcements(&mut alice, &mut bob);
+        let audio = sample_audio(100);
+        let (actions, emitted) = send_and_deliver(&mut alice, &mut bob, &audio, 2, 0);
+        assert!(emitted.is_some());
+        let first_id = bob.pending_voice_broadcasts[0].id;
+
+        // Replaying every chunk packet must not produce a second message
+        // or a second pending audio entry.
+        for action in &actions {
+            if let Action::SendBlePacket { data, .. } = action {
+                let (msg, _actions) = bob.process_incoming(data, -60, 1_700_000_000_000);
+                assert!(msg.is_none(), "replayed broadcast must be dropped");
+            }
+        }
+        assert_eq!(bob.pending_voice_broadcasts.len(), 1);
+        assert_eq!(bob.pending_voice_broadcasts[0].id, first_id);
+    }
+
+    #[test]
+    fn voice_broadcast_wrong_digest_is_rejected() {
+        let mut alice = make_engine(1);
+        let mut bob = make_engine(2);
+        exchange_key_announcements(&mut alice, &mut bob);
+        // A single-chunk broadcast whose declared digest does not match
+        // the audio must never be surfaced.
+        let meta = crate::voice_broadcast::VoiceBroadcastMeta {
+            id: [5; 16],
+            total_len: 10,
+            total_chunks: 1,
+            severity: 1,
+            codec: crate::voice_broadcast::CODEC_AAC,
+            duration_ms: 500,
+            created_at_ms: 1_700_000_000_000,
+            digest: [0; 32],
+        };
+        let frame = crate::voice_broadcast::encode_chunk(&meta, 0, b"0123456789").unwrap();
+        let packet = alice.build_signed_packet(
+            crate::voice_broadcast::PACKET_TYPE_VOICE_BROADCAST,
+            crate::voice_broadcast::VOICE_TTL,
+            &rezvan_common::BROADCAST_DESTINATION,
+            &frame,
+        );
+        let (msg, _actions) = bob.process_incoming(&packet, -60, 1_700_000_000_000);
+        assert!(msg.is_none());
+        assert!(bob.pending_voice_broadcasts.is_empty());
+        assert!(
+            bob.voice_broadcast_sessions.is_empty(),
+            "bad session must be dropped"
+        );
+    }
+
+    #[test]
+    fn voice_broadcast_journaled_event_reaches_android() {
+        let mut alice = make_engine(1);
+        let mut bob = make_engine(2);
+        exchange_key_announcements(&mut alice, &mut bob);
+        let audio = sample_audio(100); // one chunk
+        let actions = alice.send_voice_broadcast(2, 1, &audio, 1000, 1_700_000_000_000);
+        assert_eq!(actions.len(), 1);
+        for action in actions {
+            let Action::SendBlePacket { data, .. } = action else {
+                panic!("expected SendBlePacket");
+            };
+            let _outgoing = bob.process_incoming_durable(&data, -60, 1_700_000_000_000);
+        }
+        // The completed clip must have been handed to Room as a journal
+        // event (message_type 4), not lost.
+        assert!(!bob.room_events.is_empty());
+        let pending = bob.peek_room_event();
+        let [Action::NotifyUi { decrypted_message }] = pending.as_slice() else {
+            panic!("expected a NotifyUi room event, got {pending:?}");
+        };
+        assert_eq!(decrypted_message.message_type, 4);
+        assert_eq!(
+            decrypted_message.protocol_message_id,
+            Some(decrypted_message.conversation_id)
+        );
+        let meta = crate::voice_broadcast::parse_meta_content(&decrypted_message.content)
+            .expect("message content must parse as voice broadcast meta");
+        assert_eq!(meta.total_len, 100);
+        assert_eq!(meta.severity, 2);
+    }
+
+    #[test]
+    fn voice_broadcast_corrupted_chunk_is_rejected() {
+        let mut alice = make_engine(1);
+        let mut bob = make_engine(2);
+        exchange_key_announcements(&mut alice, &mut bob);
+        // Single-chunk broadcast whose chunk audio is corrupted after
+        // encoding: the frame still parses, but the digest check at
+        // reassembly must reject it.
+        let audio = sample_audio(100);
+        let meta = crate::voice_broadcast::VoiceBroadcastMeta {
+            id: [7; 16],
+            total_len: 100,
+            total_chunks: 1,
+            severity: 2,
+            codec: crate::voice_broadcast::CODEC_AMR_WB,
+            duration_ms: 250,
+            created_at_ms: 1_700_000_000_000,
+            digest: crate::voice_broadcast::audio_digest(&audio),
+        };
+        let frame = crate::voice_broadcast::encode_chunk(&meta, 0, &audio).unwrap();
+        let mut frame = frame;
+        let last = frame.len() - 1;
+        frame[last] ^= 0xFF;
+        let packet = alice.build_signed_packet(
+            crate::voice_broadcast::PACKET_TYPE_VOICE_BROADCAST,
+            crate::voice_broadcast::VOICE_TTL,
+            &rezvan_common::BROADCAST_DESTINATION,
+            &frame,
+        );
+        let (msg, _actions) = bob.process_incoming(&packet, -60, 1_700_000_000_000);
+        assert!(msg.is_none());
+        assert!(bob.pending_voice_broadcasts.is_empty());
+        assert!(
+            bob.voice_broadcast_sessions.is_empty(),
+            "bad digest must drop the session"
+        );
+    }
+
+    #[test]
+    fn voice_broadcast_rejects_invalid_parameters() {
+        let mut alice = make_engine(1);
+        assert!(alice
+            .send_voice_broadcast(6, 1, b"short", 1000, 1_700_000_000_000)
+            .is_empty());
+        assert!(alice
+            .send_voice_broadcast(1, 9, b"short", 1000, 1_700_000_000_000)
+            .is_empty());
+        assert!(alice
+            .send_voice_broadcast(1, 1, b"", 1000, 1_700_000_000_000)
+            .is_empty());
+        assert!(alice
+            .send_voice_broadcast(1, 1, &vec![0u8; 512 * 1024 + 1], 1000, 1_700_000_000_000)
+            .is_empty());
     }
 }

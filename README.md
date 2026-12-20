@@ -144,13 +144,13 @@ These items are deliberately not presented as finished features.
 | Emergency physical propagation | Protocol implemented; hardware validation pending |
 | Voice transmission | Authenticated direct voice, hardware qualification pending |
 | Voice receiver/playback | Implemented for direct chat; hardware qualification pending |
-| Wi-Fi Direct independent mesh relay | Not complete |
+| Wi-Fi Direct direct-message relay forwarding | Implemented via signed hop envelopes; hardware validation pending |
 | Identity backup/recovery | Password-encrypted identity seed export and restore |
 | OEM-specific background reliability | Not comprehensively tested |
 | Long-running RF soak test | Not performed |
 | Production release signing pipeline | Not part of the standard CI build |
 
-Direct voice uses authenticated multipart delivery and verified playback. Push-to-talk and emergency voice broadcast remain disabled; physical-device qualification is pending.
+Direct voice uses authenticated multipart delivery and verified playback. Voice broadcast (severity 1-5, AMR-WB or AAC clips up to 512 KiB) is sent as signed chunked mesh packets (protocol type 0x10) with replay suppression and digest-verified reassembly; physical-device qualification is pending.
 
 ---
 
@@ -753,11 +753,11 @@ Password-encrypted identity seed export and first-run recovery are implemented. 
 
 ### Voice
 
-Direct chat supports explicit AAC/MP4 recording and playback; device interoperability remains unqualified.
+Direct chat supports explicit AAC/MP4 recording and playback; device interoperability remains unqualified. Mesh-wide voice broadcast (severity 1-5, AMR-WB or AAC clips up to 512 KiB) is sent as signed chunked packets (protocol type 0x10), reassembled with digest verification, journaled to the voice broadcast log, and playable.
 
 ### Wi-Fi Direct
 
-Wi-Fi Direct is not yet an independent multi-hop mesh transport.
+Wi-Fi Direct carries authenticated links and relayed direct-message packets inside signed hop envelopes. Peer discovery still depends on BLE-derived addressing, and physical multi-hop qualification remains pending.
 
 ### Traffic analysis
 
@@ -784,9 +784,10 @@ Encryption protects message content but does not automatically hide radio metada
 
 - [ ] Authenticated message delivery acknowledgements
 - [x] Identity backup/recovery (seed only)
-- [ ] Complete Wi-Fi Direct mesh relay
+- [x] Wi-Fi Direct relay forwarding (software; physical qualification pending)
 - [x] Authenticated direct voice transport (physical qualification pending)
 - [x] Direct voice receiver/playback (physical qualification pending)
+- [x] Mesh-wide voice broadcast (signed chunk packets; physical qualification pending)
 - [ ] File transfer
 - [ ] Broader device compatibility matrix
 

@@ -28,6 +28,7 @@ private val tabs = listOf(
     TabItem("channels", "Channels", Icons.Filled.Forum),
     TabItem("network", "Network", Icons.Filled.Hub),
     TabItem("emergency", "Emergency", Icons.Filled.Warning),
+    TabItem("voice", "Voice", Icons.Filled.Warning),
     TabItem("settings", "Settings", Icons.Filled.Settings)
 )
 

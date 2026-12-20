@@ -79,6 +79,8 @@ pub struct PersistedEngineState {
     pub managed_channels: Vec<crate::managed_channel::Channel>,
     #[serde(default)]
     pub channel_transitions: Vec<crate::managed_channel::Transition>,
+    #[serde(default)]
+    pub pending_voice_broadcasts: Vec<crate::voice_broadcast::PendingVoiceBroadcast>,
 }
 
 #[derive(Debug)]

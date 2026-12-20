@@ -21,6 +21,14 @@
     <string name="search_contacts">Search contacts…</string>
     <string name="emergency">Emergency</string>
 
+        <!-- Voice broadcast -->
+    <string name="voice_title">Voice Broadcast</string>
+    <string name="voice_start_recording">Start recording</string>
+    <string name="voice_stop_recording">Stop recording</string>
+    <string name="voice_send">Send voice broadcast</string>
+    <string name="voice_sending">Sending voice broadcast…</string>
+    <string name="voice_no_broadcasts">No received voice broadcasts yet.</string>
+
     <!-- Chat Detail -->
     <string name="type_message">Type a message…</string>
     <string name="send">Send</string>
