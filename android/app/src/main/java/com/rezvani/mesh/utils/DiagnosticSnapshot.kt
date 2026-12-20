@@ -13,7 +13,7 @@ import org.json.JSONObject
 internal object DiagnosticSnapshot {
     fun json(context: Context): String {
         val service = MeshServiceConnection.activeService
-        val ptr = MeshServiceConnection.meshCorePtr.value
+        val ptr = MeshServiceConnection.meshCorePtr.value ?: 0L
         val native = if (ptr == 0L) null else runCatching {
             MeshCore.nativeGetResourceSnapshot(ptr)?.let { JSONObject(String(it, Charsets.UTF_8)) }
         }.getOrNull()

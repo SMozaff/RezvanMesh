@@ -13,6 +13,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.rezvani.mesh.R
 import com.rezvani.mesh.audio.VoicePlayer
 import com.rezvani.mesh.ui.components.SeverityPicker
 import com.rezvani.mesh.ui.theme.MeshDimens
